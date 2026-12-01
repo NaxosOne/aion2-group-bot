@@ -18,7 +18,10 @@ All notable changes to Kisk are documented here. The format follows
   fits: Templar tanks; Cleric and Chanter heal or support; Gladiator,
   Assassin, Ranger, Sorcerer and Spiritmaster are DPS. A member with several
   characters is only offered the ones that fit. Members with no registered
-  character, and open events, are not checked.
+  character, and open events, are not checked. The check is a switch on each
+  event type (`/eventtypes add name:… class_check:False`) and is off for
+  raids, where any class may sign up for any role; the role seats themselves
+  still apply.
 - **Field boss timers restart on their own.** After a reported spawn passes,
   the board keeps counting to the next one as an estimate (marked `≈`) until a
   member reports the real kill; after two unreported respawns it reads "not

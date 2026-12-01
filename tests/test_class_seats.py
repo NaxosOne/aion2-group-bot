@@ -53,12 +53,23 @@ def test_a_class_added_later_may_take_any_seat():
     assert all(class_fits_role("Fist Fighter", role) for role in ROLES)
 
 
-async def _press(w, button: str, *, compo=COMPO_STANDARD, size=5, characters=()):
+async def _press(
+    w,
+    button: str,
+    *,
+    compo=COMPO_STANDARD,
+    size=5,
+    characters=(),
+    activity="Krao Cave Hard",
+    members=(),
+):
     """`MEMBER` registers `characters` and presses a sign-up button.
 
     Returns (their sign-up row or None, the private replies, the menu shown).
     """
-    await w.event([], compo=compo, size=size, starts_in=60 * 60)
+    await w.event(
+        list(members), compo=compo, size=size, starts_in=60 * 60, activity=activity
+    )
     for name, char_class in characters:
         await w.db.add_character(GUILD, MEMBER, name, char_class, "dps")
     interaction = w._interaction(MEMBER, EVENT_ID)
@@ -194,6 +205,112 @@ def test_no_character_fits(tmp_path, monkeypatch):
         "🚫 Heal seats on this event are for: Cleric, Chanter. "
         "None of your characters is one of those, so pick another role."
     ]
+
+
+# ----- Raids: any class, any role -----
+
+
+def test_on_a_raid_any_class_takes_any_seat(tmp_path, monkeypatch):
+    signup, replies, _menu = _run(
+        tmp_path,
+        monkeypatch,
+        lambda w: _press(w, "tank", activity="Raid", characters=[("Nyx", "Sorcerer")]),
+    )
+    assert signup["role"] == "tank"
+    assert "You're in" in replies[0]
+
+
+def test_on_a_support_raid_a_spiritmaster_can_sign_up_as_support(tmp_path, monkeypatch):
+    signup, replies, _menu = _run(
+        tmp_path,
+        monkeypatch,
+        lambda w: _press(
+            w,
+            "heal",
+            compo=COMPO_SUPPORT,
+            size=10,
+            activity="Raid",
+            characters=[("Mio", "Spiritmaster")],
+        ),
+    )
+    assert signup["role"] == "heal"
+    assert "**Support**" in replies[0]
+
+
+def test_the_raid_type_is_matched_whatever_its_capitals(tmp_path, monkeypatch):
+    signup, _replies, _menu = _run(
+        tmp_path,
+        monkeypatch,
+        lambda w: _press(w, "tank", activity="raid", characters=[("Nyx", "Sorcerer")]),
+    )
+    assert signup["role"] == "tank"
+
+
+def test_on_a_raid_the_menu_offers_every_character(tmp_path, monkeypatch):
+    signup, _replies, menu = _run(
+        tmp_path,
+        monkeypatch,
+        lambda w: _press(
+            w,
+            "tank",
+            activity="Raid",
+            characters=[("Nyx", "Sorcerer"), ("Aegis", "Templar"), ("Kai", "Ranger")],
+        ),
+    )
+    assert signup is None  # still choosing
+    offered = [option.label for option in menu.children[0].options]
+    assert sorted(offered) == ["Aegis", "Kai", "Nyx"]
+
+
+def test_a_raid_still_has_its_role_seats(tmp_path, monkeypatch):
+    # Only the class check is lifted: one tank seat is still one tank seat.
+    async def scenario(w):
+        signup, replies, _menu = await _press(
+            w,
+            "tank",
+            activity="Raid",
+            characters=[("Nyx", "Sorcerer")],
+            members=[(1, "tank")],
+        )
+        return signup, replies, await w.lists()
+
+    signup, replies, (party, waitlist) = _run(tmp_path, monkeypatch, scenario)
+    assert signup["role"] == "tank"
+    assert (party, waitlist) == ([1], [MEMBER])
+    assert "waitlist" in replies[0]
+
+
+def test_the_check_can_be_switched_back_on_for_raids(tmp_path, monkeypatch):
+    async def scenario(w):
+        await w.db.upsert_event_type(GUILD, "Raid", class_check=True)
+        return await _press(
+            w, "tank", activity="Raid", characters=[("Nyx", "Sorcerer")]
+        )
+
+    signup, replies, _menu = _run(tmp_path, monkeypatch, scenario)
+    assert signup is None
+    assert "Tank seats on this event are for: Templar." in replies[0]
+
+
+def test_the_check_can_be_switched_off_for_any_type(tmp_path, monkeypatch):
+    async def scenario(w):
+        await w.db.upsert_event_type(GUILD, "Krao Cave Hard", class_check=False)
+        return await _press(w, "tank", characters=[("Nyx", "Sorcerer")])
+
+    signup, _replies, _menu = _run(tmp_path, monkeypatch, scenario)
+    assert signup["role"] == "tank"
+
+
+def test_an_event_whose_type_is_gone_is_still_checked(tmp_path, monkeypatch):
+    signup, replies, _menu = _run(
+        tmp_path,
+        monkeypatch,
+        lambda w: _press(
+            w, "tank", activity="Screenshot night", characters=[("Nyx", "Sorcerer")]
+        ),
+    )
+    assert signup is None
+    assert replies[0].startswith("🚫")
 
 
 @pytest.mark.parametrize("lang", ["en", "fr"])

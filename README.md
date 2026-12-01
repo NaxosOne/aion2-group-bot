@@ -98,7 +98,7 @@ Designed for larger group content such as raids and battlegrounds.
 
 A support-heavy ten. On these events the Heal button and seats read **Support**, and clerics and chanters both sign up there.
 
-On these role-based setups a registered character can only take a seat its class fits: Templar is a tank; Cleric and Chanter are heal / support; Gladiator, Assassin, Ranger, Sorcerer and Spiritmaster are DPS. Members who have not registered a character are not checked.
+On these role-based setups a registered character can only take a seat its class fits: Templar is a tank; Cleric and Chanter are heal / support; Gladiator, Assassin, Ranger, Sorcerer and Spiritmaster are DPS. Members who have not registered a character are not checked. The check is a switch on each event type and is **off for raids**: there any class can sign up for any role (`/eventtypes add name:Raid class_check:False`, or `True` to turn it back on).
 
 **Open**
 

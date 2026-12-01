@@ -168,6 +168,92 @@ def test_list_line_shows_ping_and_staff_flag(lang):
     assert i18n.t("eventtypes.staff_only_label", lang) in line
 
 
+@pytest.mark.parametrize("lang", ["en", "fr"])
+def test_list_line_says_when_any_class_may_sign_up(lang):
+    label = i18n.t("eventtypes.any_class_label", lang)
+    raid = {"name": "Raid", "emoji": "🐉", "role_id": None, "staff_only": 1}
+    assert label in describe_event_type({**raid, "class_check": 0}, lang)
+    assert label not in describe_event_type({**raid, "class_check": 1}, lang)
+    assert label not in describe_event_type(raid, lang)  # a row from before
+
+
+def test_a_new_server_checks_the_class_everywhere_but_on_raids(tmp_path):
+    async def steps(db):
+        rows = await db.get_event_types(1)
+        return {row["name"]: row["class_check"] for row in rows}
+
+    checks = _run(tmp_path, steps)
+    assert checks.pop("Raid") == 0
+    assert set(checks.values()) == {1}
+
+
+def test_the_class_check_is_edited_on_its_own(tmp_path):
+    async def steps(db):
+        await db.upsert_event_type(1, "Raid", role_id=42)
+        await db.upsert_event_type(1, "Raid", class_check=True)
+        on = await db.get_event_type(1, "Raid")
+        await db.upsert_event_type(1, "Raid", emoji="🔥")  # leaves the check alone
+        still_on = await db.get_event_type(1, "Raid")
+        await db.upsert_event_type(1, "Raid", class_check=False)
+        off = await db.get_event_type(1, "Raid")
+        await db.upsert_event_type(1, "Ludra", class_check=False)
+        await db.upsert_event_type(1, "Abyss run")
+        return (
+            (on["class_check"], on["role_id"], on["staff_only"]),
+            still_on["class_check"],
+            off["class_check"],
+            await db.event_checks_class(1, "Ludra"),
+            await db.event_checks_class(1, "Abyss run"),
+            await db.event_checks_class(1, "No such type"),
+        )
+
+    assert _run(tmp_path, steps) == ((1, 42, 1), 1, 0, False, True, True)
+
+
+def test_an_older_database_gains_the_switch_with_raids_off(tmp_path):
+    # The live server's table predates the column: CREATE TABLE IF NOT EXISTS
+    # leaves it alone, so the upgrade has to add it and set the raids once.
+    import sqlite3
+
+    path = str(tmp_path / "old.db")
+    old = sqlite3.connect(path)
+    old.execute(
+        """CREATE TABLE event_types (
+               guild_id INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+               position INTEGER NOT NULL, role_id INTEGER, emoji TEXT,
+               staff_only INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (guild_id, name))"""
+    )
+    names = ["Krao Cave Hard", "Raid", "Kawaii RAID night", "Siege"]
+    old.executemany(
+        "INSERT INTO event_types (guild_id, name, position) VALUES (1, ?, ?)",
+        [(name, position) for position, name in enumerate(names)],
+    )
+    old.commit()
+    old.close()
+
+    async def go():
+        db = Database(path)
+        await db.connect()
+        first = {r["name"]: r["class_check"] for r in await db.get_event_types(1)}
+        await db.upsert_event_type(1, "Raid", class_check=True)
+        await db.close()
+        db = Database(path)  # a restart must not switch it off again
+        await db.connect()
+        second = await db.event_checks_class(1, "Raid")
+        await db.close()
+        return first, second
+
+    first, second = asyncio.run(go())
+    assert first == {
+        "Krao Cave Hard": 1,
+        "Raid": 0,
+        "Kawaii RAID night": 0,
+        "Siege": 1,
+    }
+    assert second is True
+
+
 EVENT_TYPE_KEYS = {
     "eventtypes.admin_only": {},
     "eventtypes.added": {},
@@ -183,6 +269,7 @@ EVENT_TYPE_KEYS = {
     "eventtypes.list_hint": {},
     "eventtypes.pings": {"role": "<@&1>"},
     "eventtypes.staff_only_label": {},
+    "eventtypes.any_class_label": {},
     "eventtypes.staff_only": {"name": "Raid"},
     "eventtypes.unknown": {"name": "PvP"},
 }

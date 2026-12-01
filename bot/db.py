@@ -242,6 +242,9 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
             "recurrences": {
                 "groups": "INTEGER NOT NULL DEFAULT 1",  # siege split, threaded
             },
+            "event_types": {
+                "class_check": "INTEGER NOT NULL DEFAULT 1",  # 0 = any class
+            },
         }
         for table, columns in added.items():
             async with self.conn.execute(f"PRAGMA table_info({table})") as cur:
@@ -251,6 +254,15 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
                     await self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {kind}"
                     )
+                    if (table, name) == ("event_types", "class_check"):
+                        # Once, as the column arrives: raid types that servers
+                        # already have start with the check off, like the
+                        # default Raid type does for a new server. Admins
+                        # change it afterwards with /eventtypes add.
+                        await self.conn.execute(
+                            """UPDATE event_types SET class_check = 0
+                               WHERE name LIKE '%raid%'"""
+                        )
 
     async def _retire_slot_profiles(self) -> None:
         """Step 1 of the main/alt -> many-characters migration.
