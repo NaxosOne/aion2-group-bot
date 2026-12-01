@@ -23,9 +23,16 @@ ICONS = Path(__file__).resolve().parent.parent.parent / "assets" / "emoji"
 # Drawn at twice this size and scaled down, which smooths every edge.
 WIDTH = 900
 SCALE = 2
-PAD = 36
-GAP = 14
-PILL_H = 60
+PAD = 32
+GAP = 12
+PILL_H = 68
+# Type sizes. Discord shows the picture at well under half its width (about
+# 400 px in an embed, less on a phone), so these are large on purpose: a name
+# drawn at 30 reads at roughly 13 px there.
+T_TITLE, T_HEAD, T_NAME, T_NOTE, T_OPEN, T_INITIALS = 42, 32, 30, 26, 26, 24
+# The waitlist and a party without role seats use two wide columns, which
+# leaves room for the position, the name and the role icon.
+WIDE_COLUMNS = 2
 # Beyond these the picture stops being readable; callers use the text card.
 MAX_PARTY = 24
 MAX_WAITLIST = 12
@@ -241,25 +248,27 @@ def _seat(canvas, box, signup, picked: bool, prefix: str = "", role_icon=None):
     canvas.circle(x0 + PILL_H / 2, cy, PILL_H / 2 - 6, circle)
     initials = _initials(name)
     if initials:
-        canvas.text((x0 + PILL_H / 2, cy), initials, 20, ink, anchor="mm", bold=True)
+        canvas.text(
+            (x0 + PILL_H / 2, cy), initials, T_INITIALS, ink, anchor="mm", bold=True
+        )
     else:
-        canvas.heart(x0 + PILL_H / 2, cy + 1, 22, ink)
+        canvas.heart(x0 + PILL_H / 2, cy + 1, 26, ink)
     right = x1 - 18
     if role_icon:
-        canvas.icon(role_icon, x1 - 30, cy, 30)
-        right = x1 - 52
-    left = x0 + PILL_H + 4
-    label = _fit(prefix + name, _font(24), (right - left) * SCALE)
-    canvas.text((left, cy), label, 24, INK, bold=picked)
+        canvas.icon(role_icon, x1 - 34, cy, 36)
+        right = x1 - 60
+    left = x0 + PILL_H + 2
+    label = _fit(prefix + name, _font(T_NAME), (right - left) * SCALE)
+    canvas.text((left, cy), label, T_NAME, INK, bold=picked)
 
 
 def _open_seat(canvas, box, label: str):
     x0, y0, x1, y1 = box
     canvas.dotted_pill(box, ROSE_SOFT)
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    width = canvas.width(label, 22)
-    canvas.heart(cx - width / 2 - 14, cy + 1, 18, ROSE_SOFT)
-    canvas.text((cx - width / 2 + 2, cy), label, 22, INK_SOFT)
+    width = canvas.width(label, T_OPEN)
+    canvas.heart(cx - width / 2 - 16, cy + 1, 22, ROSE_SOFT)
+    canvas.text((cx - width / 2 + 2, cy), label, T_OPEN, INK_SOFT)
 
 
 def render(
@@ -279,82 +288,93 @@ def render(
     party, waitlist = assign(compo, size, signups)
     slots = role_slots(compo, size)
     inner = WIDTH - 2 * PAD
-    col_w = (inner - 2 * GAP) / 3
     step = PILL_H + 10
 
     if slots is not None:
         party_rows = max(slots.values())
         seats = sum(slots.values())
     else:
-        party_rows = math.ceil(max(len(party), min(size, MAX_PARTY)) / 3)
+        shown_seats = max(len(party), min(size, MAX_PARTY))
+        party_rows = math.ceil(shown_seats / WIDE_COLUMNS)
         seats = size
     shown_wait = waitlist[:MAX_WAITLIST]
-    wait_rows = math.ceil(len(shown_wait) / 3)
+    wait_rows = math.ceil(len(shown_wait) / WIDE_COLUMNS)
 
-    header_h = 74
-    column_head = 56
+    header_h = 84
+    column_head = 64
     height = PAD + header_h + column_head + party_rows * step + PAD - 10
     if waitlist:
-        height += 62 + wait_rows * step + (34 if len(waitlist) > MAX_WAITLIST else 0)
+        height += 70 + wait_rows * step + (40 if len(waitlist) > MAX_WAITLIST else 0)
     canvas = _Canvas(int(height))
 
     # ----- Title -----
-    y = PAD + 26
-    canvas.heart(PAD + 16, y + 1, 30, ROSE)
+    y = PAD + 30
+    canvas.heart(PAD + 18, y + 1, 34, ROSE)
     seated = labels["seated"].format(n=len(party), size=seats)
-    seated_w = canvas.width(seated, 24)
-    name = _fit(_clean(title) or "…", _font(36), (inner - 48 - seated_w - 24) * SCALE)
-    canvas.text((PAD + 42, y), name, 36, INK, bold=True)
-    canvas.text((WIDTH - PAD, y + 3), seated, 24, INK_SOFT, anchor="rm")
+    seated_w = canvas.width(seated, T_NOTE)
+    name = _fit(
+        _clean(title) or "…", _font(T_TITLE), (inner - 50 - seated_w - 24) * SCALE
+    )
+    canvas.text((PAD + 46, y), name, T_TITLE, INK, bold=True)
+    canvas.text((WIDTH - PAD, y + 4), seated, T_NOTE, INK_SOFT, anchor="rm")
     top = PAD + header_h
 
-    # ----- The party -----
-    def column_box(col: int, row: int, base: float):
-        x0 = PAD + col * (col_w + GAP)
+    def box(col: int, row: int, base: float, columns: int = 3):
+        width = (inner - (columns - 1) * GAP) / columns
+        x0 = PAD + col * (width + GAP)
         y0 = base + row * step
-        return (x0, y0, x0 + col_w, y0 + PILL_H)
+        return (x0, y0, x0 + width, y0 + PILL_H)
 
+    # ----- The party -----
     if slots is not None:
+        col_w = (inner - 2 * GAP) / 3
         for col, role in enumerate(ROLES):
             members = [s for s in party if s["role"] == role]
             cx = PAD + col * (col_w + GAP) + col_w / 2
-            head = f"{labels[role]}  {len(members)}/{slots[role]}"
-            head_w = canvas.width(head, 26)
-            canvas.icon(role, cx - head_w / 2 - 22, top + 22, 34)
-            canvas.text((cx - head_w / 2 + 2, top + 22), head, 26, INK, bold=True)
+            head = f"{labels[role]} {len(members)}/{slots[role]}"
+            head_w = canvas.width(head, T_HEAD)
+            canvas.icon(role, cx - head_w / 2 - 22, top + 24, 38)
+            canvas.text((cx - head_w / 2 + 4, top + 24), head, T_HEAD, INK, bold=True)
             for row in range(slots[role]):
-                box = column_box(col, row, top + column_head)
+                seat = box(col, row, top + column_head)
                 if row < len(members):
                     s = members[row]
-                    _seat(canvas, box, s, s["user_id"] == selected)
+                    _seat(canvas, seat, s, s["user_id"] == selected)
                 else:
-                    _open_seat(canvas, box, labels["open"])
+                    _open_seat(canvas, seat, labels["open"])
     else:
-        head = f"{labels['party']}  {len(party)}/{size}"
-        canvas.text((PAD, top + 22), head, 26, INK, bold=True)
-        for index in range(party_rows * 3):
-            box = column_box(index % 3, index // 3, top + column_head)
+        head = f"{labels['party']} {len(party)}/{size}"
+        canvas.text((PAD, top + 24), head, T_HEAD, INK, bold=True)
+        for index in range(party_rows * WIDE_COLUMNS):
+            seat = box(
+                index % WIDE_COLUMNS,
+                index // WIDE_COLUMNS,
+                top + column_head,
+                WIDE_COLUMNS,
+            )
             if index < len(party):
                 s = party[index]
-                _seat(canvas, box, s, s["user_id"] == selected, role_icon=s["role"])
+                _seat(canvas, seat, s, s["user_id"] == selected, role_icon=s["role"])
             elif index < min(size, MAX_PARTY):
-                _open_seat(canvas, box, labels["open"])
+                _open_seat(canvas, seat, labels["open"])
 
     # ----- The waitlist -----
     if waitlist:
-        base = top + column_head + party_rows * step + 14
+        base = top + column_head + party_rows * step + 16
         canvas.text(
-            (PAD, base + 20),
-            f"{labels['waiting']}  {len(waitlist)}",
-            26,
+            (PAD, base + 22),
+            f"{labels['waiting']} {len(waitlist)}",
+            T_HEAD,
             INK,
             bold=True,
         )
         for index, s in enumerate(shown_wait):
-            box = column_box(index % 3, index // 3, base + 48)
+            seat = box(
+                index % WIDE_COLUMNS, index // WIDE_COLUMNS, base + 54, WIDE_COLUMNS
+            )
             _seat(
                 canvas,
-                box,
+                seat,
                 s,
                 s["user_id"] == selected,
                 prefix=f"{index + 1} · ",
@@ -362,6 +382,8 @@ def render(
             )
         if len(waitlist) > MAX_WAITLIST:
             more = labels["more"].format(n=len(waitlist) - MAX_WAITLIST)
-            canvas.text((PAD, base + 48 + wait_rows * step + 12), more, 22, INK_SOFT)
+            canvas.text(
+                (PAD, base + 54 + wait_rows * step + 14), more, T_NOTE, INK_SOFT
+            )
 
     return canvas.png()

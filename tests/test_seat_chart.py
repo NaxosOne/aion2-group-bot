@@ -63,7 +63,7 @@ def test_it_is_a_png_of_the_panel_width():
     assert png.startswith(b"\x89PNG")
     image = Image.open(io.BytesIO(png))
     assert image.width == seatchart.WIDTH
-    assert 300 <= image.height <= 700
+    assert 300 <= image.height <= 800
     assert image.convert("RGB").getpixel((2, 2)) == BACKGROUND
 
 
@@ -132,7 +132,7 @@ def test_initials_come_from_the_readable_part_of_a_name():
 
 
 def test_long_text_is_cut_to_fit_with_an_ellipsis():
-    font = seatchart._font(24)
+    font = seatchart._font(seatchart.T_NAME)
     fitted = seatchart._fit("A very very long display name here", font, 300)
     assert fitted.endswith("…") and font.getlength(fitted) <= 300
     assert seatchart._fit("Seia", font, 300) == "Seia"
@@ -193,7 +193,7 @@ def test_opening_the_panel_attaches_the_picture_to_the_embed():
     name = panel["file"].filename
     assert name.endswith(".png")
     assert panel["embed"].image.url == f"attachment://{name}"
-    assert panel["embed"].title == "🎀 Krao run"
+    assert panel["embed"].title is None  # the name is drawn in the picture
     assert "pink ring" in panel["embed"].footer.text
     assert panel["file"].fp.read(4) == b"\x89PNG"
     assert isinstance(panel["view"], QueueManageView)

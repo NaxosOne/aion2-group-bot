@@ -769,7 +769,8 @@ async def _queue_reply(
     if picture is not None:
         # A new name each time, so a client never shows a cached older chart.
         name = f"queue-{event['message_id']}-{time.time_ns()}.png"
-        embed = discord.Embed(title=f"🎀 {event['title']}", colour=theme.PINK)
+        # No title: the event's name is drawn at the top of the picture.
+        embed = discord.Embed(colour=theme.PINK)
         embed.set_image(url=f"attachment://{name}")
         embed.set_footer(text=i18n.t("signup.chart_legend", lang))
         panel["embed"] = brand(embed)
