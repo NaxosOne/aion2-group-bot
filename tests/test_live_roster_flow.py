@@ -58,7 +58,7 @@ def _buttons(view: EventLayoutView) -> list[ui.Button]:
 # ----- 1. Action-first EventLayoutView -----
 
 
-def test_layout_puts_live_buttons_before_roster_with_one_staff_gear():
+def test_layout_pairs_each_role_button_with_its_own_roster_section():
     signups = [
         {
             "user_id": 1,
@@ -102,7 +102,27 @@ def test_layout_puts_live_buttons_before_roster_with_one_staff_gear():
     view = asyncio.run(build())
     assert view.total_children_count <= 40
 
-    # Action bar has exactly the 5 clean buttons (no exposed Done/Cancel/Edit/Queue).
+    # Each role section carries its own button right beside its roster.
+    sections = [c for c in view.children[0].children if isinstance(c, ui.Section)]
+    assert len(sections) == 3
+    assert [s.accessory.custom_id for s in sections] == [
+        "aion2:tank",
+        "aion2:heal",
+        "aion2:dps",
+    ]
+    assert "**Tank** · 2/2" in sections[0].children[0].content
+    assert "**Support** · 1/4" in sections[1].children[0].content
+    assert "**DPS** · 0/4" in sections[2].children[0].content
+
+    # Full role turns grey (waitlist); open roles stay coloured with counts.
+    assert sections[0].accessory.label == "Tank · waitlist"
+    assert sections[0].accessory.style is discord.ButtonStyle.secondary
+    assert sections[1].accessory.label == "Support · 3 open"
+    assert sections[1].accessory.style is discord.ButtonStyle.success
+    assert sections[2].accessory.label == "DPS · 4 open"
+    assert sections[2].accessory.style is discord.ButtonStyle.danger
+
+    # Bottom action row has only Leave + the quiet staff gear icon.
     buttons = _buttons(view)
     assert [b.custom_id for b in buttons] == [
         "aion2:tank",
@@ -111,31 +131,13 @@ def test_layout_puts_live_buttons_before_roster_with_one_staff_gear():
         "aion2:leave",
         "aion2:staff",
     ]
-    # Full role turns grey (waitlist); open roles stay coloured with counts.
-    assert buttons[0].label == "Tank · waitlist"
-    assert buttons[0].style is discord.ButtonStyle.secondary
-    assert buttons[1].label == "Support · 3 open"
-    assert buttons[1].style is discord.ButtonStyle.success
-    assert buttons[2].label == "DPS · 4 open"
-    assert buttons[2].style is discord.ButtonStyle.danger
-
-    # Action row appears BEFORE the Tank/Support/DPS roster blocks.
-    box_children = list(view.children[0].children)
-    row_index = next(
-        i for i, c in enumerate(box_children) if isinstance(c, ui.ActionRow)
-    )
-    tank_index = next(
-        i
-        for i, c in enumerate(box_children)
-        if isinstance(c, ui.TextDisplay) and "**Tank** · 2/2" in c.content
-    )
-    assert row_index < tank_index
 
     all_text = "\n".join(_texts(view))
     assert "· Gwen" in all_text  # differing IGN shown
     assert "· Kael" not in all_text  # matching IGN omitted
     assert "1. " in all_text and "<@3>" in all_text and "· Tank" in all_text
-    assert "Ludra Wed (3 open)" in all_text
+    assert "📌" not in all_text
+    assert "More open runs" not in all_text
     assert sum(len(t) for t in _texts(view)) < 4000
 
 

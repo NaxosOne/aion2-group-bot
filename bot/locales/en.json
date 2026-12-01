@@ -242,7 +242,7 @@
   "signup.tap_to_join": "**Tap your role to join** 👇",
   "signup.btn_role_open": "{label} · {n} open",
   "signup.btn_role_waitlist": "{label} · waitlist",
-  "signup.more_runs": "📌 More open runs: {links}",
+  "signup.more_runs": "More open runs: {links}",
   "signup.other_run_open": "{n} open",
   "signup.other_run_full": "full",
   "signup.staff_only": "Only the event creator or staff can manage this event.",
