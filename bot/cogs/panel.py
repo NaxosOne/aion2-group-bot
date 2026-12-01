@@ -20,12 +20,11 @@ from discord.ext import commands
 from .. import config, i18n, theme
 from ..actions import publish_event, register_absence
 from ..branding import BANNER_URL, brand
-from ..embeds import build_event_embed
 from ..errors import ModalErrorMixin, ViewErrorMixin
 from ..logic import COMPO_OPEN, COMPO_STANDARD, COMPO_SUPPORT
 from ..utils.permissions import member_is_admin, member_is_moderator
 from ..utils.time_parse import ParseError, parse_when
-from ..views import SignupView
+from ..views_common import refresh_event_message
 
 # Party setups: value -> (composition mode, size). The human-readable label and
 # description live in the locale catalogs as panel.setup_label_<value> /
@@ -499,21 +498,14 @@ class Panel(commands.Cog):
         await interaction.response.defer(ephemeral=True)
 
         # Re-render every open event so already-posted messages gain the
-        # current buttons and embed.
+        # latest live-roster layout and buttons.
         events_done = 0
         for event in await db.get_open_events(interaction.guild_id):
             channel = self.bot.get_channel(event["channel_id"])
             if channel is None:
                 continue
             try:
-                signups = await db.get_signups(event["message_id"])
-                classes = await db.get_main_classes(
-                    event["guild_id"], [s["user_id"] for s in signups]
-                )
-                embed = build_event_embed(event, signups, classes, lang)
-                await channel.get_partial_message(event["message_id"]).edit(
-                    embed=embed, view=SignupView(lang, event["compo"])
-                )
+                await refresh_event_message(self.bot, event)
                 events_done += 1
             except discord.HTTPException:
                 continue

@@ -189,6 +189,27 @@ class ProfilesMixin:
         await self.conn.commit()
         return True
 
+    async def rename_character(
+        self, guild_id: int, user_id: int, character_id: int, new_name: str
+    ) -> bool:
+        """Renames one of the member's own characters. False if missing or duplicate."""
+        row = await self.get_character(guild_id, user_id, character_id)
+        if row is None:
+            return False
+        async with self.conn.execute(
+            """SELECT id FROM profiles
+               WHERE guild_id = ? AND user_id = ? AND char_name = ? AND id != ?""",
+            (guild_id, user_id, new_name, character_id),
+        ) as cur:
+            if await cur.fetchone() is not None:
+                return False
+        await self.conn.execute(
+            "UPDATE profiles SET char_name = ? WHERE id = ?",
+            (new_name, character_id),
+        )
+        await self.conn.commit()
+        return True
+
     async def count_characters(self, guild_id: int, user_id: int) -> int:
         async with self.conn.execute(
             "SELECT COUNT(*) AS n FROM profiles WHERE guild_id = ? AND user_id = ?",

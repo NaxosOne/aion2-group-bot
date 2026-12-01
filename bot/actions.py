@@ -11,12 +11,11 @@ from datetime import datetime
 import discord
 
 from . import config, i18n
-from .embeds import build_event_embed
 from .utils.mentions import ping_permitted
 from .utils.permissions import member_is_moderator
 from .utils.threads import event_thread_name
 from .utils.time_parse import ParseError, parse_when_or_date
-from .views import SignupView
+from .views_common import deliver_event_post, fetch_other_open_runs
 
 log = logging.getLogger(__name__)
 
@@ -60,21 +59,17 @@ async def post_event(
             event["guild_id"], event["activity"]
         )
         event["emoji"] = event_type["emoji"] if event_type is not None else None
-    embed = build_event_embed(event, [], lang=lang)
-    if ping_role is not None:
-        content = ping_role.mention
-        mentions = discord.AllowedMentions(
-            roles=[ping_role], everyone=ping_role.is_default()
-        )
-    else:
-        content = None
-        mentions = discord.AllowedMentions.none()
+    other_runs = await fetch_other_open_runs(client.db, event["guild_id"])
     # Send the message first so we know its ID, which is our key.
-    message = await channel.send(
-        content=content,
-        embed=embed,
-        view=SignupView(lang, event["compo"]),
-        allowed_mentions=mentions,
+    message = await deliver_event_post(
+        channel.send,
+        event,
+        [],
+        {},
+        lang,
+        first=True,
+        other_runs=other_runs,
+        ping_role=ping_role,
     )
     try:
         await client.db.create_event(message_id=message.id, **event)

@@ -28,7 +28,7 @@ def test_listing_has_two_rows_of_buttons_in_the_agreed_order():
 
     view = asyncio.run(build())
     assert _rows(view) == {
-        0: ["aion2:tank", "aion2:heal", "aion2:dps", "aion2:leave"],
+        0: ["aion2:tank", "aion2:heal", "aion2:dps", "aion2:leave", "aion2:staff"],
         1: ["aion2:done", "aion2:cancel", "aion2:edit", "aion2:queue"],
     }
     done = next(c for c in view.children if c.custom_id == "aion2:done")
