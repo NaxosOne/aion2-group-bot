@@ -8,6 +8,8 @@ published messages stay clickable.
 
 import asyncio
 import functools
+import io
+import logging
 import time
 
 import discord
@@ -29,6 +31,7 @@ from .logic import (
     roles_for_class,
     signup_priority,
 )
+from .utils import seatchart
 from .utils.mentions import join_mentions
 from .utils.permissions import member_is_admin, member_is_moderator
 from .utils.rsvp import YES
@@ -36,6 +39,8 @@ from .utils.text import truncate_field
 from .views_common import EVENT_LOCKS, character_option, refresh_event_message
 from .views_edit import EventEditModal
 from .views_rsvp import RSVPView as RSVPView
+
+log = logging.getLogger(__name__)
 
 
 class CharacterSelect(discord.ui.Select):
@@ -361,7 +366,8 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             )
             return
         await interaction.response.send_message(
-            **_queue_panel(event, signups, lang), ephemeral=True
+            **await _queue_reply(event, signups, lang, first=True),
+            ephemeral=True,
         )
 
     # ----- Shared machinery -----
@@ -712,6 +718,70 @@ def _queue_panel(
     }
 
 
+def _draw_queue(event, signups: list, lang: str, selected: int | None) -> bytes:
+    """The seat chart for this queue as PNG bytes (see utils.seatchart)."""
+    labels = {role: seat_label(role, event["compo"]) for role in ROLES}
+    labels.update(
+        party=i18n.t("event.party", lang),
+        waiting=i18n.t("event.waitlist", lang),
+        open=i18n.t("event.open_slot", lang),
+        seated=i18n.t("signup.chart_seated", lang),
+        more=i18n.t("signup.chart_more", lang),
+    )
+    return seatchart.render(
+        event["title"], event["compo"], event["size"], signups, selected, labels
+    )
+
+
+async def _queue_reply(
+    event,
+    signups: list,
+    lang: str,
+    selected: int | None = None,
+    note: str = "",
+    choosing_role: bool = False,
+    *,
+    first: bool = False,
+) -> dict:
+    """The queue panel as message kwargs, with the queue drawn as a picture.
+
+    `first` is for the message that opens the panel (`send_message`, which
+    takes `file`); every later redraw is an edit, which takes `attachments`
+    and must always pass it, or the previous picture stays on the message.
+
+    The picture is a nicety: a queue too large for it, a server without
+    Pillow, or any drawing error falls back to the text card.
+    """
+    panel = _queue_panel(event, signups, lang, selected, note, choosing_role)
+    picture = None
+    if panel["view"] is not None and seatchart.can_draw(
+        event["compo"], event["size"], signups
+    ):
+        try:
+            # Drawing is CPU work: keep it off the event loop.
+            picture = await asyncio.to_thread(
+                _draw_queue, event, signups, lang, panel["view"].selected
+            )
+        except Exception:
+            log.warning("Seat chart unavailable, using the text card", exc_info=True)
+
+    files = []
+    if picture is not None:
+        # A new name each time, so a client never shows a cached older chart.
+        name = f"queue-{event['message_id']}-{time.time_ns()}.png"
+        embed = discord.Embed(title=f"🎀 {event['title']}", colour=theme.PINK)
+        embed.set_image(url=f"attachment://{name}")
+        embed.set_footer(text=i18n.t("signup.chart_legend", lang))
+        panel["embed"] = brand(embed)
+        files = [discord.File(io.BytesIO(picture), filename=name)]
+
+    if not first:
+        panel["attachments"] = files
+    elif files:
+        panel["file"] = files[0]
+    return panel
+
+
 class QueueSelect(discord.ui.Select):
     """Picks which sign-up the admin is about to move or remove."""
 
@@ -748,7 +818,7 @@ class QueueSelect(discord.ui.Select):
         view = self.view
         signups = await interaction.client.db.get_signups(view.event["message_id"])
         await interaction.response.edit_message(
-            **_queue_panel(view.event, signups, view.lang, int(self.values[0]))
+            **await _queue_reply(view.event, signups, view.lang, int(self.values[0]))
         )
 
 
@@ -846,7 +916,7 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
         signups = await interaction.client.db.get_signups(self.event["message_id"])
         picked = any(s["user_id"] == self.selected for s in signups)
         await interaction.response.edit_message(
-            **_queue_panel(
+            **await _queue_reply(
                 self.event,
                 signups,
                 self.lang,
@@ -858,7 +928,7 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
     async def _back(self, interaction: discord.Interaction):
         signups = await interaction.client.db.get_signups(self.event["message_id"])
         await interaction.response.edit_message(
-            **_queue_panel(self.event, signups, self.lang, self.selected)
+            **await _queue_reply(self.event, signups, self.lang, self.selected)
         )
 
     async def _set_role(self, interaction: discord.Interaction, role: str):
@@ -875,7 +945,7 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             if target is None or target["role"] == role:
                 # They left meanwhile, or already have that role: just redraw.
                 await interaction.response.edit_message(
-                    **_queue_panel(
+                    **await _queue_reply(
                         self.event,
                         signups,
                         self.lang,
@@ -910,7 +980,9 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
                 note += "\n" + i18n.t("signup.role_bumped_note", self.lang, names=names)
             # Answer the interaction first, as in _move.
             await interaction.response.edit_message(
-                **_queue_panel(self.event, signups, self.lang, self.selected, note)
+                **await _queue_reply(
+                    self.event, signups, self.lang, self.selected, note
+                )
             )
             await refresh_event_message(interaction.client, self.event)
             await checkin.sync_prompt(interaction.client, self.event)
@@ -965,7 +1037,7 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             if target is None:
                 # The picked member left the event meanwhile: just redraw.
                 await interaction.response.edit_message(
-                    **_queue_panel(self.event, signups, self.lang)
+                    **await _queue_reply(self.event, signups, self.lang)
                 )
                 return
 
@@ -979,7 +1051,7 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             # Answer the interaction first, as in _move.
             note = i18n.t("signup.removed", self.lang, name=target["display_name"])
             await interaction.response.edit_message(
-                **_queue_panel(self.event, signups, self.lang, note=note)
+                **await _queue_reply(self.event, signups, self.lang, note=note)
             )
             await refresh_event_message(interaction.client, self.event)
             await checkin.sync_prompt(interaction.client, self.event)
@@ -993,7 +1065,7 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             if self.selected not in ordered_ids:
                 # The picked member left the event meanwhile: just redraw.
                 await interaction.response.edit_message(
-                    **_queue_panel(self.event, signups, self.lang)
+                    **await _queue_reply(self.event, signups, self.lang)
                 )
                 return
 
@@ -1006,7 +1078,7 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             # Answer the interaction (redraw the ephemeral panel) before the
             # slower HTTP edit of the public event message.
             await interaction.response.edit_message(
-                **_queue_panel(self.event, signups, self.lang, self.selected)
+                **await _queue_reply(self.event, signups, self.lang, self.selected)
             )
             await refresh_event_message(interaction.client, self.event)
             await checkin.sync_prompt(interaction.client, self.event)

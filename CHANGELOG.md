@@ -46,8 +46,14 @@ All notable changes to Kisk are documented here. The format follows
 
 ### Changed
 
-- **A prettier Manage queue panel.** The panel now shows the whole queue as a
-  pink card: who is in the party, who is waiting, and which member is picked.
+- **Manage queue is a seat chart.** The panel now draws the queue as a
+  picture: one column per role with a pill for every seat, dotted pills with
+  a heart for open seats, the waitlist underneath in calling order, and a
+  pink ring around the picked member. Needs Pillow (added to
+  `requirements.txt`); without it, for a siege-sized party, or if drawing
+  fails, the panel shows the same queue as a text card by role. Names are
+  drawn with the built-in font: fancy Unicode letters are folded to plain
+  ones, accents are dropped, and emoji in a name are left out.
 - **A pink, kawaii look.** Every embed now takes its colour from one pastel
   palette (`bot/theme.py`): pink by default, mint for a full party, berry for
   cancelled, butter for completed. Embeds are signed "Kawaii Kisk ♡" with a
