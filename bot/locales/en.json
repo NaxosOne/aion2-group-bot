@@ -213,6 +213,8 @@
   "signup.role_set": "🔀 **{name}** is now {emoji} **{label}**.",
   "signup.role_changed_party": "🔀 {mention}: you've been moved to {emoji} **{label}** for **{title}**, and you're in the party! ♡",
   "signup.role_changed_waitlist": "🔀 {mention}: you've been moved to {emoji} **{label}** for **{title}**. That role is full for now, so you're on the waitlist (position {position}). ⏳",
+  "signup.role_bumped": "⏳ {mentions}: the party for **{title}** was rearranged by an admin, so you're back on the waitlist for now. You'll be pinged if a seat opens up.",
+  "signup.role_bumped_note": "⏳ Back on the waitlist: {names}.",
   "signup.queue_more": "…and {n} more",
   "signup.queue_legend": "✅ in the party · ⏳ waitlisted · ➤ selected",
   "signup.btn_edit": "Edit",

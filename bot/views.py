@@ -616,9 +616,11 @@ def _queue_embed(event, signups: list, lang: str, selected: int | None):
     lines = []
     for position, s in enumerate(ranked[:QUEUE_PANEL_ROWS], start=1):
         mark = "✅" if s["user_id"] in party_ids else "⏳"
-        line = f"{mark} {position}. {ROLE_EMOJI[s['role']]} {s['display_name']}"
+        # Names are typed by members: escaped, a stray * or _ can't break the card.
+        name = discord.utils.escape_markdown(s["display_name"])
+        line = f"{mark} {position}. {ROLE_EMOJI[s['role']]} {name}"
         if s["char_name"]:
-            line += f" · {s['char_name']}"
+            line += f" · {discord.utils.escape_markdown(s['char_name'])}"
         lines.append(f"➤ **{line}**" if s["user_id"] == selected else line)
     if len(ranked) > QUEUE_PANEL_ROWS:
         more = len(ranked) - QUEUE_PANEL_ROWS
@@ -857,6 +859,13 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
                 emoji=ROLE_EMOJI[role],
                 label=label,
             )
+            # The member keeps their queue place, so in the new role they can
+            # stand ahead of whoever held the seat. That member must not lose
+            # it in silence: the admin sees it here, and they are told below.
+            bumped = self._bumped(party_before, signups)
+            if bumped:
+                names = ", ".join(f"**{s['display_name']}**" for s in bumped)
+                note += "\n" + i18n.t("signup.role_bumped_note", self.lang, names=names)
             # Answer the interaction first, as in _move.
             await interaction.response.edit_message(
                 **_queue_panel(self.event, signups, self.lang, self.selected, note)
@@ -869,7 +878,21 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
                 signups,
                 swaps,
                 moved=self._role_change_notice(signups, role, label),
+                bumped=bumped,
             )
+
+    def _bumped(self, party_before: list, signups: list) -> list:
+        """Members a role change pushed out of the party, in queue order."""
+        party, _ = assign(self.event["compo"], self.event["size"], signups)
+        seated = {s["user_id"] for s in party}
+        was_seated = {s["user_id"] for s in party_before}
+        return [
+            s
+            for s in _ranked_signups(signups)
+            if s["user_id"] in was_seated
+            and s["user_id"] not in seated
+            and s["user_id"] != self.selected
+        ]
 
     def _role_change_notice(self, signups: list, role: str, label: str) -> str:
         """Tells the moved member their new role and where that leaves them."""
@@ -970,11 +993,13 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
         signups: list,
         swaps: list | tuple = (),
         moved: str | None = None,
+        bumped: list | tuple = (),
     ):
         """Tells the event's channel whose seat changed after an admin action.
 
         `moved` is the notice for a member whose role the admin changed; it
-        already says where they stand, so they get no second ping.
+        already says where they stand, so they get no second ping. `bumped`
+        are the members that change pushed back onto the waitlist.
         """
         client = interaction.client
         party, _ = assign(self.event["compo"], self.event["size"], signups)
@@ -989,6 +1014,15 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
         )
         if moved:
             messages.insert(0, moved)
+        if bumped:
+            messages.append(
+                i18n.t(
+                    "signup.role_bumped",
+                    self.lang,
+                    mentions=join_mentions([s["user_id"] for s in bumped]),
+                    title=self.event["title"],
+                )
+            )
         if not messages:
             return
         channel = client.get_channel(self.event["channel_id"])

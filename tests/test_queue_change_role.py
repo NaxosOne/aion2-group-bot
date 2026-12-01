@@ -175,6 +175,35 @@ def test_the_seat_they_left_goes_to_the_next_in_line(tmp_path, monkeypatch):
     assert "<@10>" not in sent[1]
 
 
+def test_a_member_pushed_out_of_the_party_is_told(tmp_path, monkeypatch):
+    # Seia signed up first, so as a tank she stands ahead of Wiz, who holds
+    # the one tank seat. Wiz loses it, and must not find out by accident.
+    async def scenario(w):
+        _first, second = await w.change(10, "tank")
+        return await w.lists(), second["content"], w.channel.sent
+
+    members = [(10, "Seia", "dps"), (11, "Wiz", "tank"), (12, "Sushi", "dps")]
+    (party, waitlist), note, sent = _run(tmp_path, monkeypatch, scenario, members)
+    assert (party, waitlist) == ([10, 12], [11])
+    assert "🔀 **Seia** is now 🛡️ **Tank**." in note
+    assert "⏳ Back on the waitlist: **Wiz**." in note
+    assert len(sent) == 2
+    assert sent[0].startswith("🔀 <@10>: you've been moved to 🛡️ **Tank**")
+    assert "you're in the party" in sent[0]
+    assert sent[1].startswith("⏳ <@11>: the party for **Krao run** was rearranged")
+    assert "back on the waitlist" in sent[1]
+
+
+def test_nobody_is_told_they_were_pushed_out_when_nobody_was(tmp_path, monkeypatch):
+    async def scenario(w):
+        _first, second = await w.change(12, "heal")
+        return second["content"], w.channel.sent
+
+    note, sent = _run(tmp_path, monkeypatch, scenario, TRIO)
+    assert "Back on the waitlist" not in note
+    assert len(sent) == 1  # only the moved member's own notice
+
+
 def test_an_admin_can_put_any_class_in_any_role(tmp_path, monkeypatch):
     # The class table guards the sign-up buttons; this is the admin's call.
     async def scenario(w):
@@ -297,3 +326,12 @@ def test_a_long_queue_is_cut_where_the_dropdown_stops():
     embed = _queue_panel(event, signups, "en")["embed"]
     lines = embed.description.split("\n")
     assert len(lines) == 26 and lines[-1] == "…and 5 more"
+
+
+def test_names_cannot_break_the_card():
+    event = {"message_id": 9, "title": "Krao run", "compo": "open", "size": 5}
+    signups = [
+        {"user_id": 10, "role": "dps", "display_name": "*sus_hi*", "char_name": "a||b"}
+    ]
+    embed = _queue_panel(event, signups, "en", selected=10)["embed"]
+    assert embed.description == "➤ **✅ 1. 🗡️ \\*sus\\_hi\\* · a\\|\\|b**"

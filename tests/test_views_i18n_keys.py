@@ -49,6 +49,8 @@ VIEW_KEYS = {
         "title": "Raid",
         "position": 2,
     },
+    "signup.role_bumped": {"mentions": "<@1>", "title": "Raid"},
+    "signup.role_bumped_note": {"names": "**Wiz**"},
     "signup.queue_more": {"n": 3},
     "signup.queue_legend": {},
     "signup.button_retired": {},
