@@ -16,13 +16,23 @@ from ..utils.permissions import member_is_admin
 
 
 def describe_event_type(row, lang: str) -> str:
-    """One line of /eventtypes list: emoji, name, ping role, staff flag."""
+    """One line of /eventtypes list: emoji, name, ping role and flags."""
     parts = [f"{row['emoji'] or '▫️'} **{row['name']}**"]
     if row["role_id"]:
         parts.append(i18n.t("eventtypes.pings", lang, role=f"<@&{row['role_id']}>"))
     if row["staff_only"]:
         parts.append(i18n.t("eventtypes.staff_only_label", lang))
+    if not _checks_class(row):
+        parts.append(i18n.t("eventtypes.any_class_label", lang))
     return " · ".join(parts)
+
+
+def _checks_class(row) -> bool:
+    """The type's class check, on for rows from before the column existed."""
+    try:
+        return bool(row["class_check"])
+    except (KeyError, IndexError):
+        return True
 
 
 async def _type_name_autocomplete(interaction: discord.Interaction, current: str):
@@ -75,6 +85,7 @@ class EventTypes(commands.GroupCog, name="eventtypes"):
         name="Name shown in the menu, e.g. “Krao Cave Hard”",
         ping="Role to ping when a group of this type is created",
         staff_only="Only moderators can create this type",
+        class_check="Check the class fits the seat (False = any class, any role)",
         emoji="Emoji shown next to it (a normal emoji or a server emoji)",
         remove_ping="Stop pinging a role for this type",
     )
@@ -87,6 +98,7 @@ class EventTypes(commands.GroupCog, name="eventtypes"):
         staff_only: bool | None = None,
         emoji: str | None = None,
         remove_ping: bool = False,
+        class_check: bool | None = None,
     ):
         lang = await i18n.resolve_lang(self.bot.db, interaction.guild)
         if await self._refuse_non_admin(interaction, lang):
@@ -111,6 +123,7 @@ class EventTypes(commands.GroupCog, name="eventtypes"):
             clear_role=remove_ping,
             emoji=emoji,
             staff_only=staff_only,
+            class_check=class_check,
         )
         if result == "full":
             await interaction.response.send_message(

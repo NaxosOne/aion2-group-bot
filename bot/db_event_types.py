@@ -1,8 +1,9 @@
 """Storage for each server's own list of event types (the panel dropdown).
 
 Admins edit the list with /eventtypes; each type can carry a role to ping when
-a group is created, an emoji, and a staff-only flag. A server that has never
-edited its list starts from DEFAULT_EVENT_TYPES.
+a group is created, an emoji, a staff-only flag, and whether sign-ups check
+the character's class against the seat. A server that has never edited its
+list starts from DEFAULT_EVENT_TYPES.
 """
 
 # Discord caps both a select menu and an autocomplete list at 25 entries.
@@ -19,6 +20,11 @@ DEFAULT_EVENT_TYPES = (
     ("Raid", "🐉", True),
 )
 
+# Default types where any class may take any seat (see `class_check`). Raids
+# are built by hand around who is online, so the class table would get in the
+# way there.
+ANY_CLASS_DEFAULTS = frozenset({"Raid"})
+
 EVENT_TYPES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS event_types (
     guild_id   INTEGER NOT NULL,
@@ -27,6 +33,7 @@ CREATE TABLE IF NOT EXISTS event_types (
     role_id    INTEGER,                           -- role pinged on creation
     emoji      TEXT,
     staff_only INTEGER NOT NULL DEFAULT 0,        -- moderators only
+    class_check INTEGER NOT NULL DEFAULT 1,       -- 0 = any class, any seat
     PRIMARY KEY (guild_id, name)
 );
 """
@@ -39,11 +46,28 @@ class EventTypesMixin:
         for position, (name, emoji, staff_only) in enumerate(DEFAULT_EVENT_TYPES):
             await self.conn.execute(
                 """INSERT OR IGNORE INTO event_types
-                   (guild_id, name, position, emoji, staff_only)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (guild_id, name, position, emoji, int(staff_only)),
+                   (guild_id, name, position, emoji, staff_only, class_check)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    guild_id,
+                    name,
+                    position,
+                    emoji,
+                    int(staff_only),
+                    int(name not in ANY_CLASS_DEFAULTS),
+                ),
             )
         await self.conn.commit()
+
+    async def event_checks_class(self, guild_id: int, activity: str) -> bool:
+        """Whether sign-ups for an event of this type check the class.
+
+        True unless the type says otherwise. An event whose type has since
+        been removed, or that was named by hand ("Other"), is checked like
+        any other.
+        """
+        row = await self.get_event_type(guild_id, activity)
+        return row is None or bool(row["class_check"])
 
     async def get_event_types(self, guild_id: int):
         """The guild's event types in display order, seeded on first use."""
@@ -74,6 +98,7 @@ class EventTypesMixin:
         clear_role: bool = False,
         emoji: str | None = None,
         staff_only: bool | None = None,
+        class_check: bool | None = None,
     ) -> str:
         """Adds a type at the end of the list, or edits an existing one.
 
@@ -88,21 +113,32 @@ class EventTypesMixin:
             position = max((row["position"] for row in types), default=-1) + 1
             await self.conn.execute(
                 """INSERT INTO event_types
-                   (guild_id, name, position, role_id, emoji, staff_only)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (guild_id, name, position, role_id, emoji, int(bool(staff_only))),
+                   (guild_id, name, position, role_id, emoji, staff_only,
+                    class_check)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    guild_id,
+                    name,
+                    position,
+                    role_id,
+                    emoji,
+                    int(bool(staff_only)),
+                    1 if class_check is None else int(class_check),
+                ),
             )
             await self.conn.commit()
             return "added"
 
         new_role = None if clear_role else (role_id or existing["role_id"])
         await self.conn.execute(
-            """UPDATE event_types SET role_id = ?, emoji = ?, staff_only = ?
+            """UPDATE event_types
+               SET role_id = ?, emoji = ?, staff_only = ?, class_check = ?
                WHERE guild_id = ? AND name = ?""",
             (
                 new_role,
                 emoji or existing["emoji"],
                 existing["staff_only"] if staff_only is None else int(staff_only),
+                existing["class_check"] if class_check is None else int(class_check),
                 guild_id,
                 name,
             ),

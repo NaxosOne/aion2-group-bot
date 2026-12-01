@@ -369,10 +369,16 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             return
 
         characters = await db.get_profiles(event["guild_id"], interaction.user.id)
-        if has_role_seats(event["compo"]) and characters:
+        if (
+            has_role_seats(event["compo"])
+            and characters
+            and await db.event_checks_class(event["guild_id"], event["activity"])
+        ):
             # Seats are per role here, so the character has to fit the seat:
             # a sorcerer in the tank seat keeps a real tank on the waitlist.
-            # Members with no registered character are taken at their word.
+            # Members with no registered character are taken at their word,
+            # and so is everyone on an event type with the check switched off
+            # (raids, by default).
             fitting = [c for c in characters if class_fits_role(c["char_class"], role)]
             if not fitting:
                 await interaction.response.send_message(

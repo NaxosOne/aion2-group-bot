@@ -80,7 +80,15 @@ class _World:
         monkeypatch.setattr(views_rsvp, "refresh_event_message", fake_refresh)
         monkeypatch.setattr(views, "refresh_event_message", fake_refresh)
 
-    async def event(self, members, *, compo=COMPO_OPEN, size=2, starts_in=10 * 60):
+    async def event(
+        self,
+        members,
+        *,
+        compo=COMPO_OPEN,
+        size=2,
+        starts_in=10 * 60,
+        activity="Krao Cave Hard",
+    ):
         """`members` = [(user_id, role), ...] in join order.
 
         By default the check-in went out 50 minutes ago and the event starts in
@@ -95,7 +103,7 @@ class _World:
             creator_id=4,
             creator_name="Wiz",
             title="Krao run",
-            activity="Krao Cave Hard",
+            activity=activity,
             compo=compo,
             size=size,
             starts_at=int(self.now + starts_in),

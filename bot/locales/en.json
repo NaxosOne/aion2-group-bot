@@ -367,6 +367,7 @@
   "eventtypes.list_hint": "Add or edit one with `/eventtypes add`, remove one with `/eventtypes remove`. Changes show up in the panel right away.",
   "eventtypes.pings": "pings {role}",
   "eventtypes.staff_only_label": "Staff only",
+  "eventtypes.any_class_label": "Any class, any role",
   "eventtypes.staff_only": "**{name}** groups can only be created by staff.",
   "eventtypes.unknown": "**{name}** isn't one of this server's event types. Pick one from the list as you type.",
   "timers.title": "Boss timers",
