@@ -298,34 +298,64 @@ async def _noop(*_args, **_kwargs):
 # ----- The panel itself -----
 
 
-def test_the_panel_lists_the_queue_in_order_and_marks_the_pick():
+def _fields(embed) -> dict:
+    return {field.name: field.value for field in embed.fields}
+
+
+def test_the_panel_is_laid_out_by_role_like_the_event_post():
     event = {"message_id": 9, "title": "Krao run", "compo": COMPO_STANDARD, "size": 5}
     signups = [
         {"user_id": 10, "role": "tank", "display_name": "Seia", "char_name": "Aegis"},
         {"user_id": 11, "role": "tank", "display_name": "Wiz", "char_name": None},
         {"user_id": 12, "role": "dps", "display_name": "Sushi", "char_name": None},
     ]
-    panel = _queue_panel(event, signups, "en", selected=11)
-    embed = panel["embed"]
+    embed = _queue_panel(event, signups, "en", selected=11)["embed"]
     assert embed.title == "🎀 Krao run"
     assert embed.colour == theme.PINK
-    assert embed.description.split("\n") == [
-        "✅ 1. 🛡️ Seia · Aegis",
-        "➤ **⏳ 2. 🛡️ Wiz**",  # one tank seat: Wiz waits, and is the pick
-        "✅ 3. 🗡️ Sushi",
-    ]
-    assert "✅ in the party" in embed.footer.text
+    assert embed.description is None
+    assert _fields(embed) == {
+        "🛡️ Tank (1/1)": "• Seia · Aegis",
+        "💚 Heal (0/1)": "♡ *open*",
+        "🗡️ DPS (1/3)": "• Sushi\n♡ *open*\n♡ *open*",
+        "⏳ Waitlist (1)": "➤ **1. 🛡️ Wiz**",  # one tank seat: Wiz waits
+    }
+    # Sections stack top to bottom rather than sitting side by side.
+    assert not any(field.inline for field in embed.fields)
+    assert embed.footer.text == "➤ = the player you picked"
 
 
-def test_a_long_queue_is_cut_where_the_dropdown_stops():
-    event = {"message_id": 9, "title": "Siege", "compo": "open", "size": 40}
+def test_the_support_party_card_says_support():
+    event = {"message_id": 9, "title": "Ludra", "compo": COMPO_SUPPORT, "size": 10}
     signups = [
-        {"user_id": u, "role": "dps", "display_name": f"m{u}", "char_name": None}
-        for u in range(1, 31)
+        {"user_id": 10, "role": "heal", "display_name": "Lux", "char_name": None}
+    ]
+    names = list(_fields(_queue_panel(event, signups, "en")["embed"]))
+    assert names == ["🛡️ Tank (0/2)", "💚 Support (1/4)", "🗡️ DPS (0/4)"]
+
+
+def test_an_open_event_has_one_party_section():
+    event = {"message_id": 9, "title": "Siege", "compo": "open", "size": 2}
+    signups = [
+        {"user_id": u, "role": role, "display_name": f"m{u}", "char_name": None}
+        for u, role in ((1, "tank"), (2, "dps"), (3, "heal"))
+    ]
+    embed = _queue_panel(event, signups, "en", selected=1)["embed"]
+    assert _fields(embed) == {
+        "👥 Party (2/2)": "➤ **• 🛡️ m1**\n• 🗡️ m2",
+        "⏳ Waitlist (1)": "1. 💚 m3",
+    }
+
+
+def test_a_long_queue_stays_within_discords_limits():
+    event = {"message_id": 9, "title": "Siege", "compo": "open", "size": 200}
+    signups = [
+        {"user_id": u, "role": "dps", "display_name": "m" * 30, "char_name": None}
+        for u in range(1, 241)
     ]
     embed = _queue_panel(event, signups, "en")["embed"]
-    lines = embed.description.split("\n")
-    assert len(lines) == 26 and lines[-1] == "…and 5 more"
+    assert all(len(field.value) <= 1024 for field in embed.fields)
+    assert len(embed) <= 6000
+    assert "215 more are signed up" in embed.footer.text
 
 
 def test_names_cannot_break_the_card():
@@ -334,4 +364,4 @@ def test_names_cannot_break_the_card():
         {"user_id": 10, "role": "dps", "display_name": "*sus_hi*", "char_name": "a||b"}
     ]
     embed = _queue_panel(event, signups, "en", selected=10)["embed"]
-    assert embed.description == "➤ **✅ 1. 🗡️ \\*sus\\_hi\\* · a\\|\\|b**"
+    assert embed.fields[0].value == "➤ **• 🗡️ \\*sus\\_hi\\* · a\\|\\|b**"

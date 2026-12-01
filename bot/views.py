@@ -25,6 +25,7 @@ from .logic import (
     classes_for_role,
     has_role_seats,
     reorder_priorities,
+    role_slots,
     roles_for_class,
     signup_priority,
 )
@@ -608,29 +609,70 @@ def _ranked_signups(signups: list) -> list:
 QUEUE_PANEL_ROWS = 25
 
 
+# One section of the card may hold this much text; with a waitlist section
+# and up to four party sections the card stays under Discord's 6000 total.
+QUEUE_SECTION_LIMIT = 900
+
+
 def _queue_embed(event, signups: list, lang: str, selected: int | None):
-    """The queue as the admin sees it: one line per sign-up, in queue order."""
-    ranked = _ranked_signups(signups)
-    party, _waitlist = assign(event["compo"], event["size"], signups)
-    party_ids = {s["user_id"] for s in party}
-    lines = []
-    for position, s in enumerate(ranked[:QUEUE_PANEL_ROWS], start=1):
-        mark = "✅" if s["user_id"] in party_ids else "⏳"
+    """The queue as the admin sees it, laid out like the event post.
+
+    One section per role with its seats (or one Party section when the event
+    has no role seats), then the waitlist in the order it will be called.
+    The picked member is marked, so the buttons' target is never in doubt.
+    """
+    party, waitlist = assign(event["compo"], event["size"], signups)
+
+    def name_of(s) -> str:
         # Names are typed by members: escaped, a stray * or _ can't break the card.
         name = discord.utils.escape_markdown(s["display_name"])
-        line = f"{mark} {position}. {ROLE_EMOJI[s['role']]} {name}"
         if s["char_name"]:
-            line += f" · {discord.utils.escape_markdown(s['char_name'])}"
-        lines.append(f"➤ **{line}**" if s["user_id"] == selected else line)
-    if len(ranked) > QUEUE_PANEL_ROWS:
-        more = len(ranked) - QUEUE_PANEL_ROWS
-        lines.append(i18n.t("signup.queue_more", lang, n=more))
-    embed = discord.Embed(
-        title=f"🎀 {event['title']}",
-        description=truncate_field("\n".join(lines), 4000),
-        colour=theme.PINK,
-    )
-    embed.set_footer(text=i18n.t("signup.queue_legend", lang))
+            name += f" · {discord.utils.escape_markdown(s['char_name'])}"
+        return name
+
+    def line(s, prefix: str) -> str:
+        text = f"{prefix} {name_of(s)}"
+        return f"➤ **{text}**" if s["user_id"] == selected else text
+
+    embed = discord.Embed(title=f"🎀 {event['title']}", colour=theme.PINK)
+    slots = role_slots(event["compo"], event["size"])
+    open_slot = f"♡ *{i18n.t('event.open_slot', lang)}*"
+    if slots is not None:
+        for role in ROLES:
+            members = [s for s in party if s["role"] == role]
+            rows = [line(s, "•") for s in members]
+            rows += [open_slot] * (slots[role] - len(members))
+            embed.add_field(
+                name=(
+                    f"{ROLE_EMOJI[role]} {seat_label(role, event['compo'])} "
+                    f"({len(members)}/{slots[role]})"
+                ),
+                value=truncate_field("\n".join(rows), QUEUE_SECTION_LIMIT),
+                inline=False,
+            )
+    else:
+        rows = [line(s, f"• {ROLE_EMOJI[s['role']]}") for s in party]
+        embed.add_field(
+            name=f"👥 {i18n.t('event.party', lang)} ({len(party)}/{event['size']})",
+            value=truncate_field("\n".join(rows) or open_slot, QUEUE_SECTION_LIMIT),
+            inline=False,
+        )
+    if waitlist:
+        rows = [
+            line(s, f"{position}. {ROLE_EMOJI[s['role']]}")
+            for position, s in enumerate(waitlist, start=1)
+        ]
+        embed.add_field(
+            name=f"⏳ {i18n.t('event.waitlist', lang)} ({len(waitlist)})",
+            value=truncate_field("\n".join(rows), QUEUE_SECTION_LIMIT),
+            inline=False,
+        )
+
+    footer = i18n.t("signup.queue_legend", lang)
+    if len(signups) > QUEUE_PANEL_ROWS:
+        more = len(signups) - QUEUE_PANEL_ROWS
+        footer += " · " + i18n.t("signup.queue_more", lang, n=more)
+    embed.set_footer(text=footer)
     return brand(embed)
 
 
