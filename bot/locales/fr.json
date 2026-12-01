@@ -242,7 +242,7 @@
   "signup.tap_to_join": "**Cliquez sur votre rôle pour vous inscrire** 👇",
   "signup.btn_role_open": "{label} · {n} libre(s)",
   "signup.btn_role_waitlist": "{label} · file",
-  "signup.more_runs": "📌 Autres sorties ouvertes : {links}",
+  "signup.more_runs": "Autres sorties ouvertes : {links}",
   "signup.other_run_open": "{n} libre(s)",
   "signup.other_run_full": "complet",
   "signup.staff_only": "Seul le créateur ou le staff peut gérer cet événement.",
