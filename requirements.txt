@@ -1,3 +1,6 @@
 discord.py>=2.4,<3
 aiosqlite>=0.20
 python-dotenv>=1.0
+# Draws the Manage queue seat chart. 10.1 is the first version with a
+# scalable built-in font; without Pillow the panel falls back to text.
+Pillow>=10.1

@@ -21,6 +21,8 @@ BUTTON_KEYS = [
     "signup.btn_up",
     "signup.btn_down",
     "signup.btn_remove",
+    "signup.btn_role",
+    "signup.btn_back",
     "signup.btn_edit",
     "lfg.btn_looking",
     "lfg.btn_available",
