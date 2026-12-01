@@ -84,6 +84,18 @@ class ProfilesMixin:
         )
         await self.conn.commit()
 
+    async def set_signup_role(self, message_id: int, user_id: int, role: str) -> None:
+        """Changes a sign-up's role in place (an admin moving a member).
+
+        Unlike signing up again, this keeps the member's place in the queue,
+        their character and their check-in answer.
+        """
+        await self.conn.execute(
+            "UPDATE signups SET role = ? WHERE message_id = ? AND user_id = ?",
+            (role, message_id, user_id),
+        )
+        await self.conn.commit()
+
     async def remove_signup(self, message_id: int, user_id: int) -> bool:
         """Removes a sign-up, and the member's check-in answer with it."""
         cur = await self.conn.execute(

@@ -8,6 +8,12 @@ All notable changes to Kisk are documented here. The format follows
 
 ### Added
 
+- **Change a member's role from Manage queue.** Pick a member, press
+  **Change role**, then Tank, Heal (Support on a support party) or DPS. They
+  keep their place in the queue, their character and their check-in answer;
+  the seat they leave goes to the next in line, and they are told their new
+  role and whether they are in the party or waiting. It is the admin's call,
+  so the class table is not consulted.
 - **Support party of 10.** A new party setup, in the panel and in `/event`:
   2 tanks / 4 support / 4 DPS. On these events the Heal button and seats are
   called "Support" (clerics and chanters sign up there); a freed or unanswered
@@ -40,6 +46,8 @@ All notable changes to Kisk are documented here. The format follows
 
 ### Changed
 
+- **A prettier Manage queue panel.** The panel now shows the whole queue as a
+  pink card: who is in the party, who is waiting, and which member is picked.
 - **A pink, kawaii look.** Every embed now takes its colour from one pastel
   palette (`bot/theme.py`): pink by default, mint for a full party, berry for
   cancelled, butter for completed. Embeds are signed "Kawaii Kisk ♡" with a

@@ -199,13 +199,18 @@ def test_manage_queue_on_an_empty_event_replies_without_a_view(tmp_path, monkeyp
 def test_manage_queue_opens_with_a_single_signup(tmp_path, monkeypatch):
     (reply,) = _open_queue(tmp_path, monkeypatch, [(10, "Seia", "dps")])
     assert isinstance(reply["view"], QueueManageView)
-    assert [c.custom_id for c in reply["view"].children[:3]] == [
+    assert [c.custom_id for c in reply["view"].children[:4]] == [
         "queue:up",
         "queue:down",
+        "queue:role",
         "queue:remove",
     ]
 
 
 def test_an_empty_queue_opens_as_a_single_line():
     panel = _queue_panel({"message_id": 9}, [], "en")
-    assert panel == {"content": i18n.t("signup.manage_empty", "en"), "view": None}
+    assert panel == {
+        "content": i18n.t("signup.manage_empty", "en"),
+        "embed": None,  # clears the queue list when the last sign-up goes
+        "view": None,
+    }

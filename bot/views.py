@@ -7,16 +7,19 @@ published messages stay clickable.
 """
 
 import asyncio
+import functools
 import time
 
 import discord
 
-from . import checkin, config, i18n
+from . import checkin, config, i18n, theme
+from .branding import brand
 from .embeds import ROLE_EMOJI, build_event_embed, seat_label
 from .errors import ViewErrorMixin
 from .logic import (
     MOVE_DOWN,
     MOVE_UP,
+    ROLES,
     assign,
     class_fits_role,
     classes_for_role,
@@ -28,6 +31,7 @@ from .logic import (
 from .utils.mentions import join_mentions
 from .utils.permissions import member_is_admin, member_is_moderator
 from .utils.rsvp import YES
+from .utils.text import truncate_field
 from .views_common import EVENT_LOCKS, character_option, refresh_event_message
 from .views_edit import EventEditModal
 from .views_rsvp import RSVPView as RSVPView
@@ -600,20 +604,67 @@ def _ranked_signups(signups: list) -> list:
     return sorted(signups, key=signup_priority, reverse=True)
 
 
+# The panel lists this many sign-ups, the most a Discord dropdown can offer.
+QUEUE_PANEL_ROWS = 25
+
+
+def _queue_embed(event, signups: list, lang: str, selected: int | None):
+    """The queue as the admin sees it: one line per sign-up, in queue order."""
+    ranked = _ranked_signups(signups)
+    party, _waitlist = assign(event["compo"], event["size"], signups)
+    party_ids = {s["user_id"] for s in party}
+    lines = []
+    for position, s in enumerate(ranked[:QUEUE_PANEL_ROWS], start=1):
+        mark = "✅" if s["user_id"] in party_ids else "⏳"
+        line = f"{mark} {position}. {ROLE_EMOJI[s['role']]} {s['display_name']}"
+        if s["char_name"]:
+            line += f" · {s['char_name']}"
+        lines.append(f"➤ **{line}**" if s["user_id"] == selected else line)
+    if len(ranked) > QUEUE_PANEL_ROWS:
+        more = len(ranked) - QUEUE_PANEL_ROWS
+        lines.append(i18n.t("signup.queue_more", lang, n=more))
+    embed = discord.Embed(
+        title=f"🎀 {event['title']}",
+        description=truncate_field("\n".join(lines), 4000),
+        colour=theme.PINK,
+    )
+    embed.set_footer(text=i18n.t("signup.queue_legend", lang))
+    return brand(embed)
+
+
 def _queue_panel(
-    event, signups: list, lang: str, selected: int | None = None, note: str = ""
+    event,
+    signups: list,
+    lang: str,
+    selected: int | None = None,
+    note: str = "",
+    choosing_role: bool = False,
 ) -> dict:
-    """The admin queue panel as message kwargs (content and view).
+    """The admin queue panel as message kwargs (content, embed and view).
 
     With nobody signed up there is nothing to pick, and Discord rejects a
     dropdown without options, so the panel then shrinks to a single line.
+    `choosing_role` swaps the move buttons for the three role buttons.
     """
     prefix = f"{note}\n\n" if note else ""
     if not signups:
-        return {"content": prefix + i18n.t("signup.manage_empty", lang), "view": None}
+        return {
+            "content": prefix + i18n.t("signup.manage_empty", lang),
+            "embed": None,
+            "view": None,
+        }
+    view = QueueManageView(
+        event, signups, lang, selected=selected, choosing_role=choosing_role
+    )
+    if choosing_role:
+        target = next(s for s in signups if s["user_id"] == view.selected)
+        content = i18n.t("signup.role_pick", lang, name=target["display_name"])
+    else:
+        content = i18n.t("signup.manage_intro", lang)
     return {
-        "content": prefix + i18n.t("signup.manage_intro", lang),
-        "view": QueueManageView(event, signups, lang, selected=selected),
+        "content": prefix + content,
+        "embed": _queue_embed(event, signups, lang, view.selected),
+        "view": view,
     }
 
 
@@ -670,11 +721,23 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
     _BUTTONS = {
         "queue:up": "signup.btn_up",
         "queue:down": "signup.btn_down",
+        "queue:role": "signup.btn_role",
         "queue:remove": "signup.btn_remove",
+    }
+    # The role buttons shown after "Change role", styled like the sign-up ones.
+    _ROLE_STYLES = {
+        "tank": discord.ButtonStyle.primary,
+        "heal": discord.ButtonStyle.success,
+        "dps": discord.ButtonStyle.danger,
     }
 
     def __init__(
-        self, event, signups: list, lang: str = "en", selected: int | None = None
+        self,
+        event,
+        signups: list,
+        lang: str = "en",
+        selected: int | None = None,
+        choosing_role: bool = False,
     ):
         super().__init__(timeout=180)
         self.event = event
@@ -689,7 +752,35 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             key = self._BUTTONS.get(getattr(child, "custom_id", None))
             if key is not None:
                 child.label = i18n.t(key, lang)
+        if choosing_role:
+            current = next(s["role"] for s in ranked if s["user_id"] == selected)
+            self._show_role_buttons(current)
         self.add_item(QueueSelect(ranked, party_ids, selected, lang, event["compo"]))
+
+    def _show_role_buttons(self, current_role: str) -> None:
+        """Replaces the move buttons with one button per role, plus Back."""
+        for child in list(self.children):
+            self.remove_item(child)
+        for role in ROLES:
+            button = discord.ui.Button(
+                label=seat_label(role, self.event["compo"]),
+                emoji=ROLE_EMOJI[role],
+                style=self._ROLE_STYLES[role],
+                custom_id=f"queue:role:{role}",
+                disabled=role == current_role,  # already theirs
+                row=1,
+            )
+            button.callback = functools.partial(self._set_role, role=role)
+            self.add_item(button)
+        back = discord.ui.Button(
+            label=i18n.t("signup.btn_back", self.lang),
+            emoji="↩️",
+            style=discord.ButtonStyle.secondary,
+            custom_id="queue:back",
+            row=1,
+        )
+        back.callback = self._back
+        self.add_item(back)
 
     @discord.ui.button(
         emoji="⬆️", style=discord.ButtonStyle.primary, custom_id="queue:up", row=1
@@ -702,6 +793,101 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
     )
     async def down_button(self, interaction: discord.Interaction, _):
         await self._move(interaction, MOVE_DOWN)
+
+    @discord.ui.button(
+        emoji="🔀", style=discord.ButtonStyle.secondary, custom_id="queue:role", row=1
+    )
+    async def role_button(self, interaction: discord.Interaction, _):
+        """Step 1 of a role change: show the three role buttons."""
+        signups = await interaction.client.db.get_signups(self.event["message_id"])
+        picked = any(s["user_id"] == self.selected for s in signups)
+        await interaction.response.edit_message(
+            **_queue_panel(
+                self.event,
+                signups,
+                self.lang,
+                self.selected if picked else None,
+                choosing_role=picked,  # they left meanwhile: just redraw
+            )
+        )
+
+    async def _back(self, interaction: discord.Interaction):
+        signups = await interaction.client.db.get_signups(self.event["message_id"])
+        await interaction.response.edit_message(
+            **_queue_panel(self.event, signups, self.lang, self.selected)
+        )
+
+    async def _set_role(self, interaction: discord.Interaction, role: str):
+        """Step 2: move the picked member to `role`, keeping their queue place.
+
+        An admin's call, so the class table is not consulted. The seat they
+        leave goes to the next in line for it, like any freed seat.
+        """
+        db = interaction.client.db
+        message_id = self.event["message_id"]
+        async with SignupView._locks[message_id]:
+            signups = await db.get_signups(message_id)
+            target = next((s for s in signups if s["user_id"] == self.selected), None)
+            if target is None or target["role"] == role:
+                # They left meanwhile, or already have that role: just redraw.
+                await interaction.response.edit_message(
+                    **_queue_panel(
+                        self.event,
+                        signups,
+                        self.lang,
+                        self.selected if target is not None else None,
+                    )
+                )
+                return
+
+            party_before, _ = assign(self.event["compo"], self.event["size"], signups)
+            await db.set_signup_role(message_id, self.selected, role)
+            signups = await db.get_signups(message_id)
+            await self._confirm_if_seated(interaction.client, party_before, signups)
+            swaps = await checkin.run_autofill(
+                interaction.client, self.event, time.time()
+            )
+            signups = await db.get_signups(message_id)
+
+            label = seat_label(role, self.event["compo"])
+            note = i18n.t(
+                "signup.role_set",
+                self.lang,
+                name=target["display_name"],
+                emoji=ROLE_EMOJI[role],
+                label=label,
+            )
+            # Answer the interaction first, as in _move.
+            await interaction.response.edit_message(
+                **_queue_panel(self.event, signups, self.lang, self.selected, note)
+            )
+            await refresh_event_message(interaction.client, self.event)
+            await checkin.sync_prompt(interaction.client, self.event)
+            await self._announce_promoted(
+                interaction,
+                party_before,
+                signups,
+                swaps,
+                moved=self._role_change_notice(signups, role, label),
+            )
+
+    def _role_change_notice(self, signups: list, role: str, label: str) -> str:
+        """Tells the moved member their new role and where that leaves them."""
+        party, waitlist = assign(self.event["compo"], self.event["size"], signups)
+        fields = {
+            "mention": f"<@{self.selected}>",
+            "emoji": ROLE_EMOJI[role],
+            "label": label,
+            "title": self.event["title"],
+        }
+        if any(s["user_id"] == self.selected for s in party):
+            return i18n.t("signup.role_changed_party", self.lang, **fields)
+        position = next(
+            i for i, s in enumerate(waitlist, start=1) if s["user_id"] == self.selected
+        )
+        return i18n.t(
+            "signup.role_changed_waitlist", self.lang, position=position, **fields
+        )
 
     @discord.ui.button(
         emoji="🚫", style=discord.ButtonStyle.danger, custom_id="queue:remove", row=1
@@ -778,9 +964,18 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             await client.db.set_rsvp(event["message_id"], self.selected, YES)
 
     async def _announce_promoted(
-        self, interaction, party_before: list, signups: list, swaps: list | tuple = ()
+        self,
+        interaction,
+        party_before: list,
+        signups: list,
+        swaps: list | tuple = (),
+        moved: str | None = None,
     ):
-        """Tells the event's channel whose seat changed after an admin action."""
+        """Tells the event's channel whose seat changed after an admin action.
+
+        `moved` is the notice for a member whose role the admin changed; it
+        already says where they stand, so they get no second ping.
+        """
         client = interaction.client
         party, _ = assign(self.event["compo"], self.event["size"], signups)
         messages = checkin.change_messages(
@@ -789,8 +984,11 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             party,
             list(swaps),
             self.lang,
+            skip_user_id=self.selected if moved else None,
             confirm_ids=await checkin.unconfirmed_ids(client, self.event, time.time()),
         )
+        if moved:
+            messages.insert(0, moved)
         if not messages:
             return
         channel = client.get_channel(self.event["channel_id"])
