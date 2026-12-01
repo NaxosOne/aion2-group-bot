@@ -186,8 +186,11 @@ def test_the_menu_only_offers_characters_that_fit(tmp_path, monkeypatch):
             characters=[("Nyx", "Sorcerer"), ("Aegis", "Templar"), ("Kai", "Ranger")],
         ),
     )
-    assert signup is None  # still choosing
+    # Multi-character players are seated straight away with a fitting default,
+    # and the optional switch menu offers only the characters that fit.
+    assert signup is not None and signup["role"] == "dps"
     assert isinstance(menu, CharacterPicker)
+    assert menu.switching is True
     offered = [option.label for option in menu.children[0].options]
     assert sorted(offered) == ["Kai", "Nyx"]
 
@@ -247,17 +250,23 @@ def test_the_raid_type_is_matched_whatever_its_capitals(tmp_path, monkeypatch):
 
 
 def test_on_a_raid_the_menu_offers_every_character(tmp_path, monkeypatch):
-    signup, _replies, menu = _run(
-        tmp_path,
-        monkeypatch,
-        lambda w: _press(
+    async def scenario(w):
+        signup, _replies, menu = await _press(
             w,
             "tank",
             activity="Raid",
             characters=[("Nyx", "Sorcerer"), ("Aegis", "Templar"), ("Kai", "Ranger")],
-        ),
-    )
-    assert signup is None  # still choosing
+        )
+        character = await w.db.get_character(GUILD, MEMBER, signup["character_id"])
+        return signup, character["char_name"], menu
+
+    signup, default_name, menu = _run(tmp_path, monkeypatch, scenario)
+    # Smart default picks the Templar for Tank straight away, while offering
+    # every character in the optional switch menu.
+    assert signup is not None and signup["role"] == "tank"
+    assert default_name == "Aegis"
+    assert isinstance(menu, CharacterPicker)
+    assert menu.switching is True
     offered = [option.label for option in menu.children[0].options]
     assert sorted(offered) == ["Aegis", "Kai", "Nyx"]
 

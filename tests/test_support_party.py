@@ -44,7 +44,11 @@ def ids(items):
 
 
 def _heal_label(view) -> str:
-    return next(c.label for c in view.children if c.custom_id == "aion2:heal")
+    return next(
+        c.label
+        for c in view.walk_children()
+        if getattr(c, "custom_id", None) == "aion2:heal"
+    )
 
 
 # ----- Seats -----
@@ -131,7 +135,7 @@ def test_the_button_still_says_support_after_someone_leaves(tmp_path, monkeypatc
 
     edits = _run(tmp_path, monkeypatch, scenario)
     assert len(edits) == 1
-    assert _heal_label(edits[0]["view"]) == "Support"
+    assert _heal_label(edits[0]["view"]) == "Support · 1 open"
 
 
 def test_the_admin_queue_names_the_seat_support():

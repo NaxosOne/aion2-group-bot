@@ -14,7 +14,7 @@ from . import config, theme
 # Bump when the artwork changes: the asset URLs are otherwise stable, so a
 # changed image would keep serving from Discord's image cache until it expires.
 # The `?v=` below makes Discord treat a new version as a fresh URL and refetch.
-ASSET_VERSION = "3"
+ASSET_VERSION = "4"
 
 
 def asset_url(name: str) -> str:
@@ -24,6 +24,7 @@ def asset_url(name: str) -> str:
 
 LOGO_URL = asset_url("avatar.png")
 BANNER_URL = asset_url("banner.png")
+ROSTER_BANNER_URL = asset_url("roster/banner-slim.jpg")
 RECRUIT_BANNER_URL = asset_url("banners/recruitment.png")
 
 # Event type -> banner slug. Legacy French labels (kept on old events) map to

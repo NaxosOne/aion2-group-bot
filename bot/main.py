@@ -14,6 +14,7 @@ from .cogs.recruitment import ApplyButton, DecisionButton
 from .cogs.timers import TimersBoardView
 from .db import Database
 from .errors import report_error
+from .utils.app_emojis import sync_application_emojis
 from .views import RetiredButtonsView, RSVPView, SignupView
 
 
@@ -43,6 +44,7 @@ class GroupBot(commands.Bot):
     async def setup_hook(self):
         self.tree.on_error = self.on_tree_error
         await self.db.connect()
+        await sync_application_emojis(self)
         await self.tree.set_translator(KiskTranslator())
 
         # Re-register the persistent views so the buttons of already

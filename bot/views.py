@@ -16,7 +16,7 @@ import discord
 
 from . import checkin, config, i18n, theme
 from .branding import brand
-from .embeds import ROLE_EMOJI, build_event_embed, seat_label
+from .embeds import ROLE_EMOJI, seat_label
 from .errors import ViewErrorMixin
 from .logic import (
     MOVE_DOWN,
@@ -36,11 +36,125 @@ from .utils.mentions import join_mentions
 from .utils.permissions import member_is_admin, member_is_moderator
 from .utils.rsvp import YES
 from .utils.text import truncate_field
-from .views_common import EVENT_LOCKS, character_option, refresh_event_message
+from .views_common import (
+    EVENT_LOCKS,
+    character_option,
+    deliver_event_post,
+    fetch_other_open_runs,
+    refresh_event_message,
+)
 from .views_edit import EventEditModal
+from .views_quick_profile import QuickClassView
 from .views_rsvp import RSVPView as RSVPView
 
 log = logging.getLogger(__name__)
+
+
+def pick_default_character(characters: list, role: str):
+    """Smartest default character for a multi-character member clicking `role`.
+
+    `characters` is already ordered main-first (`db.get_profiles`). Prefers a
+    character whose class naturally fits `role`, then one whose saved role is
+    `role`, then the member's main (first entry).
+    """
+    for row in characters:
+        if class_fits_role(row["char_class"], role):
+            return row
+    for row in characters:
+        if row["role"] == role:
+            return row
+    return characters[0]
+
+
+class StaffDrawerView(ViewErrorMixin, discord.ui.View):
+    """Private staff drawer opened by the quiet ⚙️ button on an event post.
+
+    Shows only the controls the clicking member is allowed to use, keeping the
+    public event card focused purely on player sign-up buttons.
+    """
+
+    def __init__(
+        self,
+        signups: "SignupView",
+        event,
+        lang: str,
+        *,
+        can_close_edit: bool,
+        can_manage_queue: bool,
+    ):
+        super().__init__(timeout=300)
+        self.signups = signups
+        self.event = event
+        self.lang = lang
+        if can_close_edit:
+            btn = discord.ui.Button(
+                label=i18n.t("signup.btn_edit", lang),
+                emoji="✏️",
+                style=discord.ButtonStyle.secondary,
+                custom_id="staff:edit",
+            )
+            btn.callback = self._on_edit
+            self.add_item(btn)
+        if can_manage_queue:
+            btn = discord.ui.Button(
+                label=i18n.t("signup.btn_manage", lang),
+                emoji="🧮",
+                style=discord.ButtonStyle.secondary,
+                custom_id="staff:queue",
+            )
+            btn.callback = self._on_queue
+            self.add_item(btn)
+        if can_close_edit:
+            done_btn = discord.ui.Button(
+                label=i18n.t("signup.btn_done", lang),
+                emoji="✅",
+                style=discord.ButtonStyle.secondary,
+                custom_id="staff:done",
+            )
+            done_btn.callback = self._on_done
+            self.add_item(done_btn)
+
+            cancel_btn = discord.ui.Button(
+                label=i18n.t("signup.btn_cancel", lang),
+                emoji="🗑️",
+                style=discord.ButtonStyle.danger,
+                custom_id="staff:cancel",
+            )
+            cancel_btn.callback = self._on_cancel
+            self.add_item(cancel_btn)
+
+    async def _fresh_open_event(self, interaction: discord.Interaction):
+        return await self.signups._load_open_event(
+            interaction, self.event["message_id"]
+        )
+
+    async def _on_edit(self, interaction: discord.Interaction):
+        event = await self._fresh_open_event(interaction)
+        if event is None:
+            return
+        await interaction.response.send_modal(EventEditModal(event, self.lang))
+
+    async def _on_queue(self, interaction: discord.Interaction):
+        event = await self._fresh_open_event(interaction)
+        if event is None:
+            return
+        await self.signups._open_queue_for_event(interaction, event, self.lang)
+
+    async def _on_done(self, interaction: discord.Interaction):
+        event = await self._fresh_open_event(interaction)
+        if event is None:
+            return
+        await self.signups._complete_event(
+            interaction, event, self.lang, from_drawer=True
+        )
+
+    async def _on_cancel(self, interaction: discord.Interaction):
+        event = await self._fresh_open_event(interaction)
+        if event is None:
+            return
+        await self.signups._cancel_event(
+            interaction, event, self.lang, from_drawer=True
+        )
 
 
 class CharacterSelect(discord.ui.Select):
@@ -191,6 +305,17 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         custom_id="aion2:leave",
     )
     async def leave_button(self, interaction: discord.Interaction, _):
+        await self._leave(interaction)
+
+    @discord.ui.button(
+        emoji="⚙️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="aion2:staff",
+    )
+    async def staff_button(self, interaction: discord.Interaction, _):
+        await self._open_staff_drawer(interaction)
+
+    async def _leave(self, interaction: discord.Interaction):
         db = interaction.client.db
         lang = await i18n.resolve_lang(db, interaction.guild)
         event = await self._open_event(interaction)
@@ -218,6 +343,37 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             await checkin.sync_prompt(interaction.client, event)
             await self.announce_promoted(interaction, event, party_before, swaps)
 
+    async def _open_staff_drawer(self, interaction: discord.Interaction):
+        db = interaction.client.db
+        lang = await i18n.resolve_lang(db, interaction.guild)
+        event = await self._open_event(interaction)
+        if event is None:
+            return
+
+        is_creator = interaction.user.id == event["creator_id"]
+        is_mod = await member_is_moderator(db, interaction.user)
+        is_admin = await member_is_admin(db, interaction.user)
+        can_close_edit = is_creator or is_mod
+        can_manage_queue = is_admin
+        if not (can_close_edit or can_manage_queue):
+            await interaction.response.send_message(
+                i18n.t("signup.staff_only", lang), ephemeral=True
+            )
+            return
+
+        drawer = StaffDrawerView(
+            self,
+            event,
+            lang,
+            can_close_edit=can_close_edit,
+            can_manage_queue=can_manage_queue,
+        )
+        await interaction.response.send_message(
+            i18n.t("signup.staff_title", lang, title=event["title"]),
+            view=drawer,
+            ephemeral=True,
+        )
+
     @discord.ui.button(
         label="Complete event",
         emoji="✅",
@@ -231,7 +387,17 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         event = await self._open_event(interaction)
         if event is None:
             return
+        await self._complete_event(interaction, event, lang)
 
+    async def _complete_event(
+        self,
+        interaction: discord.Interaction,
+        event,
+        lang: str,
+        *,
+        from_drawer: bool = False,
+    ):
+        db = interaction.client.db
         is_creator = interaction.user.id == event["creator_id"]
         is_mod = await member_is_moderator(db, interaction.user)
         if not (is_creator or is_mod):
@@ -247,9 +413,11 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         # The message and its buttons are going away, so no interaction reaches
         # this event's lock again: drop it rather than leak one lock per event.
         self._locks.pop(event["message_id"], None)
-        await interaction.response.send_message(
-            i18n.t("signup.completed", lang, title=event["title"]), ephemeral=True
-        )
+        done_msg = i18n.t("signup.completed", lang, title=event["title"])
+        if from_drawer:
+            await interaction.response.edit_message(content=done_msg, view=None)
+        else:
+            await interaction.response.send_message(done_msg, ephemeral=True)
         await self._delete_event_voice(interaction, event)
         await interaction.client.get_cog("Groups").delete_event_listing(event)
 
@@ -266,7 +434,17 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         event = await self._open_event(interaction)
         if event is None:
             return
+        await self._cancel_event(interaction, event, lang)
 
+    async def _cancel_event(
+        self,
+        interaction: discord.Interaction,
+        event,
+        lang: str,
+        *,
+        from_drawer: bool = False,
+    ):
+        db = interaction.client.db
         is_creator = interaction.user.id == event["creator_id"]
         is_mod = await member_is_moderator(db, interaction.user)
         if not (is_creator or is_mod):
@@ -282,22 +460,47 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         classes = await db.get_main_classes(
             event["guild_id"], [s["user_id"] for s in signups]
         )
-        embed = build_event_embed(event, signups, classes, lang)
-        await interaction.response.edit_message(embed=embed, view=None)
         self._locks.pop(event["message_id"], None)  # see done_button
 
         party, waitlist = assign(event["compo"], event["size"], signups)
         mentions = join_mentions(s["user_id"] for s in party + waitlist)
-        await interaction.followup.send(
-            i18n.t(
-                "signup.cancelled",
-                lang,
-                title=event["title"],
-                who=interaction.user.mention,
+        notice = i18n.t(
+            "signup.cancelled",
+            lang,
+            title=event["title"],
+            who=interaction.user.mention,
+        ) + (f"\n{mentions}" if mentions else "")
+
+        if from_drawer:
+            await interaction.response.edit_message(
+                content=i18n.t(
+                    "signup.cancelled",
+                    lang,
+                    title=event["title"],
+                    who=interaction.user.mention,
+                ),
+                view=None,
             )
-            + (f"\n{mentions}" if mentions else ""),
-            allowed_mentions=discord.AllowedMentions(users=True),
-        )
+            await refresh_event_message(interaction.client, event)
+            channel = interaction.client.get_channel(event["channel_id"])
+            if channel is None:
+                channel = await interaction.client.fetch_channel(event["channel_id"])
+            await channel.send(
+                notice, allowed_mentions=discord.AllowedMentions(users=True)
+            )
+        else:
+            await deliver_event_post(
+                interaction.response.edit_message,
+                event,
+                signups,
+                classes,
+                lang,
+                fallback_view=None,
+            )
+            await interaction.followup.send(
+                notice,
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
         await self._delete_event_voice(interaction, event)
 
     async def _delete_event_voice(self, interaction, event):
@@ -350,7 +553,12 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         event = await self._open_event(interaction)
         if event is None:
             return
+        await self._open_queue_for_event(interaction, event, lang)
 
+    async def _open_queue_for_event(
+        self, interaction: discord.Interaction, event, lang: str
+    ):
+        db = interaction.client.db
         # Managing the queue is a Kisk-admin action.
         if not await member_is_admin(db, interaction.user):
             await interaction.response.send_message(
@@ -401,7 +609,27 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         existing = await db.get_signup(event["message_id"], interaction.user.id)
         already_in_this_role = existing is not None and existing["role"] == role
 
-        if already_in_this_role and len(characters) < 2:
+        if already_in_this_role:
+            if len(characters) > 1:
+                picker = CharacterPicker(
+                    self,
+                    event,
+                    role,
+                    characters,
+                    current_id=existing["character_id"],
+                    switching=True,
+                    lang=lang,
+                )
+                intro = i18n.t(
+                    "signup.pick_switch",
+                    lang,
+                    emoji=ROLE_EMOJI[role],
+                    label=seat_label(role, event["compo"]),
+                )
+                await interaction.response.send_message(
+                    intro, view=picker, ephemeral=True
+                )
+                return
             await interaction.response.send_message(
                 i18n.t(
                     "signup.already_role",
@@ -413,42 +641,52 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             )
             return
 
-        # Members with several characters say which one they're bringing;
-        # everyone else is signed up straight away, as before.
-        if len(characters) > 1:
-            picker = CharacterPicker(
-                self,
-                event,
-                role,
-                characters,
-                current_id=existing["character_id"] if existing else None,
-                switching=already_in_this_role,
-                lang=lang,
-            )
-            intro = (
-                i18n.t(
-                    "signup.pick_switch",
-                    lang,
-                    emoji=ROLE_EMOJI[role],
-                    label=seat_label(role, event["compo"]),
-                )
-                if already_in_this_role
-                else i18n.t(
-                    "signup.pick_join",
-                    lang,
-                    emoji=ROLE_EMOJI[role],
-                    label=seat_label(role, event["compo"]),
-                )
-            )
-            await interaction.response.send_message(intro, view=picker, ephemeral=True)
-            return
-
+        # Always seat immediately in-place so the roster updates right under
+        # the player's thumb (no off-screen ephemeral dropdown trap).
+        chosen = pick_default_character(characters, role) if characters else None
+        switching = existing is not None
         async with self._locks[event["message_id"]]:
             message, party_before = await self.perform_join(
-                interaction, event, role, characters[0] if characters else None, lang
+                interaction, event, role, chosen, lang
             )
-            await interaction.response.send_message(message, ephemeral=True)
-            await refresh_event_message(interaction.client, event)
+            party, _waitlist = assign(
+                event["compo"],
+                event["size"],
+                await db.get_signups(event["message_id"]),
+            )
+            seated_now = any(s["user_id"] == interaction.user.id for s in party)
+
+            if len(characters) > 1:
+                picker = CharacterPicker(
+                    self,
+                    event,
+                    role,
+                    characters,
+                    current_id=chosen["id"],
+                    switching=True,
+                    lang=lang,
+                )
+                reply = f"{message}\n{i18n.t('signup.pick_switch_hint', lang)}"
+                await interaction.response.send_message(
+                    reply, view=picker, ephemeral=True
+                )
+                await refresh_event_message(interaction.client, event)
+            elif not characters:
+                reply = f"{message}\n{i18n.t('signup.quick_class_prompt', lang)}"
+                await interaction.response.send_message(
+                    reply,
+                    view=QuickClassView(event, role, lang),
+                    ephemeral=True,
+                )
+                await refresh_event_message(interaction.client, event)
+            elif switching and seated_now:
+                # Switching role and still seated with 1 character: the live
+                # seat move on the card is the whole answer — no chat clutter.
+                await self._update_message(interaction, event)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+                await refresh_event_message(interaction.client, event)
+
             await checkin.sync_prompt(interaction.client, event)
             await self.announce_promoted(interaction, event, party_before)
 
@@ -545,8 +783,12 @@ class SignupView(ViewErrorMixin, discord.ui.View):
 
     async def _open_event(self, interaction: discord.Interaction):
         """Finds the event tied to the clicked message, if it's still open."""
+        return await self._load_open_event(interaction, interaction.message.id)
+
+    async def _load_open_event(self, interaction: discord.Interaction, message_id: int):
+        """Finds an open event by its message id, else replies ephemerally."""
         lang = await i18n.resolve_lang(interaction.client.db, interaction.guild)
-        event = await interaction.client.db.get_event(interaction.message.id)
+        event = await interaction.client.db.get_event(message_id)
         if event is None:
             await interaction.response.send_message(
                 i18n.t("signup.event_gone", lang),
@@ -564,7 +806,7 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         return event
 
     async def _update_message(self, interaction: discord.Interaction, event) -> list:
-        """Updates the message's embed and returns the fresh sign-ups.
+        """Updates the event post in place and returns the fresh sign-ups.
 
         Named `_update_message` on purpose: `_refresh` is an internal discord.py
         View method (`View._refresh(components)`), and shadowing it crashes the
@@ -576,12 +818,26 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         classes = await db.get_main_classes(
             event["guild_id"], [s["user_id"] for s in signups]
         )
-        embed = build_event_embed(event, signups, classes, lang)
+        other_runs = (
+            await fetch_other_open_runs(
+                db, event["guild_id"], exclude_message_id=event["message_id"]
+            )
+            if event["status"] == "open"
+            else []
+        )
         # A fresh view rather than `self`: after a restart `self` is the
         # instance registered at startup, whose labels are the defaults, and
         # sending it would rename this event's buttons.
-        view = SignupView(lang, event["compo"])
-        await interaction.response.edit_message(embed=embed, view=view)
+        fallback = SignupView(lang, event["compo"])
+        await deliver_event_post(
+            interaction.response.edit_message,
+            event,
+            signups,
+            classes,
+            lang,
+            other_runs=other_runs,
+            fallback_view=fallback,
+        )
         return signups
 
     async def announce_promoted(
@@ -1169,8 +1425,29 @@ class RetiredButtonsView(ViewErrorMixin, discord.ui.View):
         db = interaction.client.db
         lang = await i18n.resolve_lang(db, interaction.guild)
         event = await db.get_event(interaction.message.id)
-        compo = event["compo"] if event is not None else None
-        await interaction.response.edit_message(view=SignupView(lang, compo))
+        if event is not None:
+            signups = await db.get_signups(event["message_id"])
+            classes = await db.get_main_classes(
+                event["guild_id"], [s["user_id"] for s in signups]
+            )
+            other_runs = (
+                await fetch_other_open_runs(
+                    db, event["guild_id"], exclude_message_id=event["message_id"]
+                )
+                if event["status"] == "open"
+                else []
+            )
+            await deliver_event_post(
+                interaction.response.edit_message,
+                event,
+                signups,
+                classes,
+                lang,
+                other_runs=other_runs,
+                fallback_view=SignupView(lang, event["compo"]),
+            )
+        else:
+            await interaction.response.edit_message(view=SignupView(lang, None))
         await interaction.followup.send(
             i18n.t("signup.button_retired", lang), ephemeral=True
         )
