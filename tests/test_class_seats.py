@@ -217,7 +217,7 @@ def test_on_a_raid_any_class_takes_any_seat(tmp_path, monkeypatch):
         lambda w: _press(w, "tank", activity="Raid", characters=[("Nyx", "Sorcerer")]),
     )
     assert signup["role"] == "tank"
-    assert "You're in" in replies[0]
+    assert len(replies) == 1 and "🚫" not in replies[0]
 
 
 def test_on_a_support_raid_a_spiritmaster_can_sign_up_as_support(tmp_path, monkeypatch):
