@@ -21,5 +21,8 @@ MAUVE = discord.Colour(0x9A8793)  # closed and over
 # the title still sorts and searches as plain text.
 SPARKLE = "₊˚⊹♡"
 
+# Discord bot username synced via bot.utils.bot_profile on startup.
+BOT_USERNAME = "Sushiiba"
+
 # What the author line of every embed says, next to the logo.
-NAME = "Kawaii Kisk ♡"
+NAME = "Sushiiba ♡"

@@ -15,6 +15,7 @@ from .cogs.timers import TimersBoardView
 from .db import Database
 from .errors import report_error
 from .utils.app_emojis import sync_application_emojis
+from .utils.bot_profile import sync_bot_profile
 from .views import RetiredButtonsView, RSVPView, SignupView
 
 
@@ -111,6 +112,9 @@ class GroupBot(commands.Bot):
 
     async def on_ready(self):
         print(f"Logged in as {self.user} (id {self.user.id})")
+        changed = await sync_bot_profile(self)
+        if any(changed.values()):
+            print(f"Synced bot profile: {changed}")
 
     async def close(self):
         await self.db.close()

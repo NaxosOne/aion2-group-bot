@@ -23,7 +23,7 @@ class Settings(commands.Cog):
     @app_commands.command(
         name="language",
         description=locale_str(
-            "Set the language Kisk uses on this server",
+            "Set the language Sushiiba uses on this server",
             key="commands.language.description",
         ),
     )
@@ -56,10 +56,13 @@ class Settings(commands.Cog):
 
     @app_commands.command(
         name="admin-role",
-        description="Set a role Kisk treats as an admin (Manage Server only)",
+        description="Set a role Sushiiba treats as an admin (Manage Server only)",
     )
     @app_commands.describe(
-        role="The role to grant Kisk-admin powers (leave empty to see the current one)",
+        role=(
+            "The role to grant Sushiiba-admin powers "
+            "(leave empty to see the current one)"
+        ),
         clear="Remove the configured admin role",
     )
     @app_commands.default_permissions(manage_guild=True)

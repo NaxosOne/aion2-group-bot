@@ -57,9 +57,9 @@ def test_the_check_in_is_pink():
     assert build_rsvp_embed(EVENT, [], [], []).colour == theme.PINK
 
 
-def test_embeds_are_signed_kawaii_kisk():
+def test_embeds_are_signed_sushiiba():
     embed = brand(discord.Embed(title="x"))
-    assert embed.author.name == "Kawaii Kisk ♡"
+    assert embed.author.name == "Sushiiba ♡"
     assert embed.author.icon_url == LOGO_URL
 
 
