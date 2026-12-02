@@ -13,18 +13,23 @@ accept text fields — dropdowns have to live in a message:
      description — plus a free-text name when the type is "Other").
 """
 
+import logging
+import time
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from .. import config, i18n, theme
-from ..actions import publish_event, register_absence
+from ..actions import publish_event, register_absence, repost_event
 from ..branding import BANNER_URL, brand
 from ..errors import ModalErrorMixin, ViewErrorMixin
 from ..logic import COMPO_OPEN, COMPO_STANDARD, COMPO_SUPPORT
 from ..utils.permissions import member_is_admin, member_is_moderator
 from ..utils.time_parse import ParseError, parse_when
-from ..views_common import refresh_event_message
+from ..views_common import post_is_card, refresh_event_message
+
+log = logging.getLogger(__name__)
 
 # Party setups: value -> (composition mode, size). The human-readable label and
 # description live in the locale catalogs as panel.setup_label_<value> /
@@ -497,17 +502,43 @@ class Panel(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
-        # Re-render every open event so already-posted messages gain the
-        # latest live-roster layout and buttons.
+        # Redraw every open event with the current layout and buttons. A post
+        # made as a Components v2 card cannot be edited into the embed, so it
+        # is posted again and its sign-ups move with it. Oldest first, so the
+        # reposted events keep their order in the channel.
         events_done = 0
-        for event in await db.get_open_events(interaction.guild_id):
+        events_moved = 0
+        left_behind: list[str] = []
+        now = time.time()
+        open_events = sorted(
+            await db.get_open_events(interaction.guild_id),
+            key=lambda ev: ev["message_id"],
+        )
+        for event in open_events:
             channel = self.bot.get_channel(event["channel_id"])
             if channel is None:
                 continue
+            # An event already under way is left alone: it is cleaned up soon.
+            started = event["starts_at"] is not None and event["starts_at"] < now
             try:
-                await refresh_event_message(self.bot, event)
-                events_done += 1
+                is_card = await post_is_card(channel, event["message_id"])
+                if is_card and not started:
+                    result = await repost_event(self.bot, event)
+                    if result is None:
+                        continue
+                    events_moved += 1
+                    if not result.old_deleted:
+                        left_behind.append(
+                            f"https://discord.com/channels/{event['guild_id']}"
+                            f"/{event['channel_id']}/{event['message_id']}"
+                        )
+                else:
+                    await refresh_event_message(self.bot, event, include_view=True)
+                    events_done += 1
             except discord.HTTPException:
+                continue
+            except Exception:
+                log.exception("Could not redeploy event %s", event["message_id"])
                 continue
 
         # Refresh the panel in place when we know where it is.
@@ -529,10 +560,14 @@ class Panel(commands.Cog):
         panel_state = i18n.t(
             "redeploy.panel_yes" if panel_done else "redeploy.panel_no", lang
         )
-        await interaction.followup.send(
-            i18n.t("redeploy.done", lang, events=events_done, panel=panel_state),
-            ephemeral=True,
-        )
+        report = i18n.t("redeploy.done", lang, events=events_done, panel=panel_state)
+        if events_moved:
+            report += "\n" + i18n.t("redeploy.moved", lang, events=events_moved)
+        if left_behind:
+            report += "\n" + i18n.t(
+                "redeploy.left_behind", lang, links=" ".join(left_behind)
+            )
+        await interaction.followup.send(report, ephemeral=True)
 
 
 async def setup(bot: commands.Bot):

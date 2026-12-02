@@ -83,10 +83,10 @@ class QuickIgnView(ViewErrorMixin, discord.ui.View):
 
 
 class _QuickClassButton(discord.ui.Button):
-    def __init__(self, char_class: str, *, highlight: bool, row: int):
+    def __init__(self, char_class: str, *, highlight: bool, row: int, guild=None):
         super().__init__(
             label=char_class,
-            emoji=app_emojis.class_emoji(char_class) or None,
+            emoji=app_emojis.class_emoji(char_class, guild=guild) or None,
             style=(
                 discord.ButtonStyle.primary
                 if highlight
@@ -103,7 +103,7 @@ class _QuickClassButton(discord.ui.Button):
 class QuickClassView(ViewErrorMixin, discord.ui.View):
     """1-tap class picker shown privately to a member who has no profile yet."""
 
-    def __init__(self, event, role: str, lang: str = "en"):
+    def __init__(self, event, role: str, lang: str = "en", *, guild=None):
         super().__init__(timeout=300)
         self.event = event
         self.role = role
@@ -116,6 +116,7 @@ class QuickClassView(ViewErrorMixin, discord.ui.View):
                     char_class,
                     highlight=class_fits_role(char_class, role),
                     row=idx // 4,
+                    guild=guild,
                 )
             )
 

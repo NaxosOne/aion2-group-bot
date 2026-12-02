@@ -140,8 +140,14 @@ EVENT = {
 }
 
 
-def test_event_posts_have_no_banner_image():
-    assert build_event_embed(EVENT, []).image.url is None
+def test_event_posts_show_the_roster_banner_not_per_type_art():
+    # The per-type banners were dropped on request; the post now carries the
+    # same pink banner as the sign-up card, and only while sign-ups are open.
+    from bot.branding import ROSTER_BANNER_URL
+
+    assert build_event_embed(EVENT, []).image.url == ROSTER_BANNER_URL
+    closed = build_event_embed({**EVENT, "status": "done"}, [])
+    assert closed.image.url is None
 
 
 def test_event_title_uses_the_types_saved_emoji():

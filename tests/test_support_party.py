@@ -100,14 +100,13 @@ def test_the_heal_seat_is_called_support_only_in_the_support_party():
 def test_the_event_post_says_support():
     embed = build_event_embed(SUPPORT_EVENT, [signup(10, "heal")])
     names = [field.name for field in embed.fields]
-    assert any("Support (1/4)" in name for name in names)
-    assert not any("Heal" in name for name in names)
-    assert "Support" in embed.description and "Heal" not in embed.description
+    assert "🟩 SUPPORT · 1/4" in names
+    assert not any("HEAL" in name.upper() for name in names)
 
 
 def test_a_standard_event_still_says_heal():
     embed = build_event_embed({**EVENT, "size": 10}, [signup(10, "heal")])
-    assert any("Heal (1/2)" in field.name for field in embed.fields)
+    assert any(field.name == "🟩 HEAL · 1/2" for field in embed.fields)
 
 
 def test_the_sign_up_button_says_support():

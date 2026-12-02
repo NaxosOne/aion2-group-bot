@@ -50,7 +50,7 @@ class GroupBot(commands.Bot):
 
         # Re-register the persistent views so the buttons of already
         # published messages keep working after a restart.
-        self.add_view(SignupView())
+        self.add_view(SignupView(all_handlers=True))
         self.add_view(RetiredButtonsView())
         self.add_view(RSVPView())
         self.add_view(VoteView())

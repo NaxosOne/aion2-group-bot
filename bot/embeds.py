@@ -3,7 +3,7 @@
 import discord
 
 from . import config, i18n, theme
-from .branding import activity_icon_url, brand
+from .branding import ROSTER_BANNER_URL, activity_icon_url, brand
 from .logic import (
     COMPO_SUPPORT,
     ROLES,
@@ -13,6 +13,7 @@ from .logic import (
     role_slots,
     split_groups,
 )
+from .utils import app_emojis
 from .utils.rsvp import checkin_tally
 from .utils.text import truncate_field
 
@@ -70,7 +71,7 @@ COLOUR_CANCELLED = theme.BERRY
 # even when every field is under 1024, so the composition/waitlist fields share
 # this budget: each is truncated to the budget split across them (never above
 # the 1024 per-field limit). Kept below 6000 to leave room for title/footer.
-EMBED_FIELD_BUDGET = 5000
+EMBED_FIELD_BUDGET = 4900
 
 
 def activity_emoji(event) -> str:
@@ -90,54 +91,215 @@ def _row_get(row, key: str):
         return None
 
 
-def _class_suffix(signup, classes: dict, *, role_shown: bool = False) -> str:
-    """Suffix " — 🛡️ Kratos (Templar)" naming the character brought along.
+# Coloured square that ties each role column to its button underneath it:
+# blue Tank, green Heal/Support, red DPS, the same colours as the buttons.
+ROLE_SQUARE = {"tank": "🟦", "heal": "🟩", "dps": "🟥"}
 
-    The class icon leads so the party reads as a column of classes at a
-    glance. Falls back to the member's main class when they signed up without
-    picking a character, and to nothing at all when they have no profile.
-    A class with no configured icon (free text) simply has none.
 
-    `role_shown` says the line already starts with the role icon: with the
-    Unicode defaults a class shares its glyph with a role (Templar and Tank
-    are both 🛡️), and the same icon twice on one line reads as a mistake.
-    Servers that installed the class icons never hit this.
+def _class_icon(char_class: str | None, guild) -> str:
+    """The Aion 2 class icon to show, or "" when there is none to show.
+
+    The server's own class emoji (`:Templar:` …) first, then a custom emoji
+    set in `.env`. A built-in pictograph is never used: Seia asked for the
+    Aion 2 icons or, failing that, the class written out.
     """
-    name = _row_get(signup, "char_name")
+    if not char_class:
+        return ""
+    server = app_emojis.guild_class_emoji(char_class, guild)
+    if server is not None:
+        return str(server)
+    configured = str(config.CLASS_EMOJI.get(char_class, "") or "")
+    return configured if configured.startswith("<") else ""
+
+
+def _seat_line(signup, classes: dict, guild=None, compact: int = 0) -> str:
+    """One player: class icon, mention, then their in-game name if different.
+
+    `<:Templar:…> @Kael · Kratos`. A player whose class has no icon gets the
+    class in words instead (`@Kael · Kratos · *Templar*`), so the class can
+    always be told at a glance. `compact` shortens the line for a roster too
+    long for its field (see `_fit`): 1 drops the in-game name, 2 writes the
+    class as a word instead of the icon (a word is far shorter than the
+    ~35-character icon code), 3 keeps only the mention, so even a very long
+    queue lists everyone rather than cutting people off.
+    """
+    if compact >= 3:
+        return f"<@{signup['user_id']}>"
     char_class = _row_get(signup, "char_class") or classes.get(signup["user_id"])
-    icon = config.CLASS_EMOJI.get(char_class, "") if char_class else ""
-    if icon and role_shown and icon == ROLE_EMOJI.get(signup["role"]):
-        icon = ""
-    if icon:
-        icon += " "
-    if name and char_class:
-        return f" — {icon}*{name} ({char_class})*"
-    if name:
-        return f" — *{name}*"
-    return f" — {icon}*{char_class}*" if char_class else ""
+    icon = _class_icon(char_class, guild) if compact < 2 else ""
+    line = f"{icon} <@{signup['user_id']}>" if icon else f"<@{signup['user_id']}>"
+    name = _row_get(signup, "char_name")
+    shown = _row_get(signup, "display_name") or ""
+    if compact < 1 and name and name.casefold() != shown.casefold():
+        line += f" · {name}"
+    if char_class and not icon:
+        line += f" · *{char_class}*"
+    return line
 
 
-def _names(members: list, classes: dict) -> str:
+# How a roster too long for its field is tightened, one step at a time, before
+# anyone is hidden: how much of each line to keep (see `_seat_line`).
+_TIGHTEN = (0, 1, 2, 3)
+
+
+def _units(text: str) -> int:
+    """Length the way Discord may count it: UTF-16 units, so 🛡️ weighs 2.
+
+    Counting this way is never less than the plain character count, so a field
+    that fits here fits under either rule.
+    """
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit(render, cap: int) -> str:
+    """The fullest rendering of a roster that fits in `cap`.
+
+    `render(compact)` returns the text at one tightening level. Discord rejects
+    the whole message when a single field passes 1024, and a server class icon
+    costs about 35 characters a player (`<:Spiritmaster:1234567890123456789>`),
+    so a long roster no longer fits written out in full. Players are only cut
+    off once every level is spent.
+    """
+    text = ""
+    for compact in _TIGHTEN:
+        text = render(compact)
+        if _units(text) <= cap:
+            return text
+    limit = cap
+    cut = truncate_field(text, limit)
+    while _units(cut) > cap and limit > 1:
+        limit -= _units(cut) - cap
+        cut = truncate_field(text, limit)
+    return cut
+
+
+def _role_field_value(
+    members: list,
+    classes: dict,
+    open_count: int,
+    lang: str,
+    guild=None,
+    cap: int = 1024,
+    waiting: list = (),
+) -> str:
+    """A role column: its players, its open seats, then who is waiting for it.
+
+    Waiting players sit at the bottom of their own role's column, marked ⏳
+    and numbered by their place in line for that role: a freed seat only ever
+    goes to the next player waiting in the same role.
+    """
+    slot = i18n.t("event.open_slot", lang)
+
+    def render(compact: int, *, merged: bool = True) -> str:
+        parts = [_seat_line(s, classes, guild, compact) for s in members]
+        if open_count > 1 and merged:
+            parts.append(f"♡ *{slot}* ×{open_count}")
+        else:
+            parts.extend([f"♡ *{slot}*"] * max(0, open_count))
+        parts.extend(
+            f"⏳ {i}. {_seat_line(s, classes, guild, compact)}"
+            for i, s in enumerate(waiting, start=1)
+        )
+        return "\n".join(parts) if parts else "*—*"
+
+    full = render(0, merged=False)
+    return full if _units(full) <= cap else _fit(render, cap)
+
+
+def _role_led_lines(members: list, classes: dict, guild, compact: int) -> list[str]:
+    """Players of a party without role columns, each led by their role icon."""
+    return [
+        f"{ROLE_EMOJI[s['role']]} {_seat_line(s, classes, guild, compact)}"
+        for s in members
+    ]
+
+
+def _add_party_field(
+    embed: discord.Embed, name: str, members: list, classes: dict, guild, cap: int
+) -> None:
+    """The open party: one list while it fits, three columns once it does not.
+
+    A 25-seat sign-up list with server icons is well past one field's 1024
+    characters; cutting it there would hide half the party. It flows into
+    three side-by-side columns instead (read down, then across), and only
+    tightens the lines if even that is not enough.
+    """
     if not members:
-        return "*—*"
-    return "\n".join(f"• <@{s['user_id']}>{_class_suffix(s, classes)}" for s in members)
+        embed.add_field(name=name, value="*—*", inline=False)
+        return
+    full = "\n".join(_role_led_lines(members, classes, guild, 0))
+    if _units(full) <= cap:
+        embed.add_field(name=name, value=full, inline=False)
+        return
+
+    per_column = -(-len(members) // 3)
+
+    def columns(compact: int) -> list[str]:
+        lines = _role_led_lines(members, classes, guild, compact)
+        return [
+            "\n".join(lines[i : i + per_column])
+            for i in range(0, len(lines), per_column)
+        ]
+
+    for compact in _TIGHTEN:
+        values = columns(compact)
+        if all(_units(v) <= cap for v in values):
+            break
+    else:
+        values = [_fit(lambda _c, v=v: v, cap) for v in values]
+    for index, value in enumerate(values):
+        embed.add_field(name=name if index == 0 else "​", value=value, inline=True)
 
 
-def _role_field_value(members: list, classes: dict, open_count: int, lang: str) -> str:
-    """A role field: its members, then one faded line per still-open seat."""
-    parts = []
-    if members:
-        parts.append(_names(members, classes))
-    if open_count > 0:
-        slot = i18n.t("event.open_slot", lang)
-        parts.extend([f"♡ *{slot}*"] * open_count)
-    return "\n".join(parts) if parts else "*—*"
+def _waitlist_value(waitlist: list, classes: dict, event, guild, cap: int) -> str:
+    """The waitlist on one line: `1. <icon> @Late (Tank) · 2. …`."""
+    with_roles = role_slots(event["compo"], event["size"]) is not None
+
+    def render(compact: int) -> str:
+        return " · ".join(
+            f"{i}. {_seat_line(s, classes, guild, compact)}"
+            + (f" ({seat_label(s['role'], event['compo'])})" if with_roles else "")
+            for i, s in enumerate(waitlist, start=1)
+        )
+
+    return _fit(render, cap)
+
+
+def _with_note_label(description: str, lang: str) -> list[str]:
+    """The officer's note, led by a bold "Note:".
+
+    The note is the officer's own Markdown, so the label goes where it keeps
+    that intact: inside a heading (`# Note: …`), on its own line before a
+    list or quote, otherwise at the start of the first line.
+    """
+    label = f"**{i18n.t('event.note_label', lang)}**"
+    lines = description.splitlines() or [""]
+    first = lines[0]
+    hashes = len(first) - len(first.lstrip("#"))
+    if 0 < hashes <= 3 and first[hashes : hashes + 1] == " ":
+        lines[0] = f"{first[: hashes + 1]}{label} {first[hashes + 1 :]}"
+    elif first.lstrip().startswith(("- ", "* ", "> ", "1. ")) or not first.strip():
+        lines.insert(0, label)
+    else:
+        lines[0] = f"{label} {first}"
+    return lines
 
 
 def build_event_embed(
-    event, signups: list, classes: dict | None = None, lang: str = "en"
+    event,
+    signups: list,
+    classes: dict | None = None,
+    lang: str = "en",
+    *,
+    guild=None,
 ) -> discord.Embed:
     """Builds an event's embed from its database row.
+
+    Laid out as: title; the time on its own line; the officer's note set
+    apart as a quote; Tank / Support / DPS as three columns, each headed by
+    the colour of its button; the waitlist on one line; the banner; and a
+    footer pointing at the buttons underneath, which run left to right in
+    the same order as the columns.
 
     `classes`: {user_id: main character's class} to display the class of
     members who filled in their /profile.
@@ -148,6 +310,7 @@ def build_event_embed(
     completed = event["status"] == "done"
     size = event["size"]
     full = len(party) >= size
+    open_event = not cancelled and not completed
 
     emoji = activity_emoji(event)
     title = f"{emoji} {event['title']}"
@@ -156,34 +319,17 @@ def build_event_embed(
     elif completed:
         title = f"✅ {event['title']}"
 
-    # The role fields below already show the layout, so no "Setup" line —
-    # just the event type in clear text, with the schedule when there is one.
-    header = f"**{event['activity']}**"
+    # Kept short on purpose: the title's emoji already says what kind of
+    # event it is, and the buttons already say how many seats are open.
+    lines = []
     if event["starts_at"]:
-        header += f" • 🕘 <t:{event['starts_at']}:F> (<t:{event['starts_at']}:R>)"
-    lines = [header]
+        lines.append(f"🕘 **<t:{event['starts_at']}:F>** · <t:{event['starts_at']}:R>")
     if event["description"]:
-        lines.append(event["description"])
+        lines.extend(_with_note_label(event["description"], lang))
 
-    # A "still needed" summary nudges players to fill the right roles. Only for
-    # a live standard event that isn't full yet (open mode already shows n/size).
-    open_event = not cancelled and not completed
     missing = (
         missing_slots(event["compo"], event["size"], signups) if open_event else {}
     )
-    if missing:
-        roles_txt = ", ".join(
-            i18n.t(
-                "event.needs_role",
-                lang,
-                n=missing[role],
-                emoji=ROLE_EMOJI[role],
-                label=seat_label(role, event["compo"]),
-            )
-            for role in ROLES
-            if role in missing
-        )
-        lines.append(i18n.t("event.needs", lang, roles=roles_txt))
 
     if cancelled:
         colour = COLOUR_CANCELLED
@@ -194,30 +340,44 @@ def build_event_embed(
     else:
         colour = COLOUR_OPEN
 
-    embed = discord.Embed(title=title, description="\n".join(lines), colour=colour)
-    brand(embed)
+    # No author line: the bot's name and avatar already sit above the post.
+    embed = discord.Embed(
+        title=title, description="\n".join(lines) or None, colour=colour
+    )
 
     # Share the total-embed budget across the composition and waitlist fields so
     # a maxed siege stays under Discord's 6000-char ceiling (see EMBED_FIELD_BUDGET).
     slots = role_slots(event["compo"], event["size"])
+    # On role events the waiting players sit inside their role's column, so
+    # only the other layouts have a waitlist line of their own.
+    separate_waitlist = bool(waitlist) and slots is None
     if slots is not None:
         comp_fields = len(ROLES)
     elif (_row_get(event, "groups") or 1) > 1:
         comp_fields = event["groups"]
     else:
         comp_fields = 1
-    field_cap = min(1024, EMBED_FIELD_BUDGET // (comp_fields + (1 if waitlist else 0)))
+    field_cap = min(
+        1024, EMBED_FIELD_BUDGET // (comp_fields + (1 if separate_waitlist else 0))
+    )
 
     if slots is not None:
         by_role = {role: [s for s in party if s["role"] == role] for role in ROLES}
         for role in ROLES:
             embed.add_field(
                 name=(
-                    f"{ROLE_EMOJI[role]} {seat_label(role, event['compo'])} "
-                    f"({len(by_role[role])}/{slots[role]})"
+                    f"{ROLE_SQUARE[role]} "
+                    f"{seat_label(role, event['compo']).upper()} · "
+                    f"{len(by_role[role])}/{slots[role]}"
                 ),
                 value=_role_field_value(
-                    by_role[role], classes, missing.get(role, 0), lang
+                    by_role[role],
+                    classes,
+                    missing.get(role, 0),
+                    lang,
+                    guild=guild,
+                    cap=field_cap,
+                    waiting=[s for s in waitlist if s["role"] == role],
                 ),
                 inline=True,
             )
@@ -231,57 +391,50 @@ def build_event_embed(
                     f"⚔️ {i18n.t('event.group', lang, n=index)} "
                     f"({len(members)}/{group_size})"
                 ),
-                value=truncate_field(
-                    "\n".join(
-                        f"• {ROLE_EMOJI[s['role']]} <@{s['user_id']}>"
-                        f"{_class_suffix(s, classes, role_shown=True)}"
-                        for s in members
-                    )
-                    or "*—*",
+                value=_fit(
+                    lambda compact, members=members: (
+                        "\n".join(_role_led_lines(members, classes, guild, compact))
+                        or "*—*"
+                    ),
                     field_cap,
                 ),
                 inline=True,
             )
     else:
+        _add_party_field(
+            embed,
+            f"👥 {i18n.t('event.party', lang)} ({len(party)}/{event['size']})",
+            party,
+            classes,
+            guild,
+            # Up to three columns share the budget with the waitlist.
+            min(1024, EMBED_FIELD_BUDGET // (3 + (1 if separate_waitlist else 0))),
+        )
+
+    if separate_waitlist:
+        # One line under the columns: "⏳ Waitlist (2) · 1. … · 2. …".
+        head = f"⏳ **{i18n.t('event.waitlist', lang)} ({len(waitlist)})** · "
         embed.add_field(
-            name=f"👥 {i18n.t('event.party', lang)} ({len(party)}/{event['size']})",
-            value=truncate_field(
-                "\n".join(
-                    f"• {ROLE_EMOJI[s['role']]} <@{s['user_id']}>"
-                    f"{_class_suffix(s, classes, role_shown=True)}"
-                    for s in party
-                )
-                or "*—*",
-                field_cap,
-            ),
+            name="\u200b",
+            value=head
+            + _waitlist_value(waitlist, classes, event, guild, field_cap - len(head)),
             inline=False,
         )
 
-    if waitlist:
-        embed.add_field(
-            name=f"⏳ {i18n.t('event.waitlist', lang)} ({len(waitlist)})",
-            value=truncate_field(
-                "\n".join(
-                    f"{i}. {ROLE_EMOJI[s['role']]} <@{s['user_id']}>"
-                    f"{_class_suffix(s, classes, role_shown=True)}"
-                    for i, s in enumerate(waitlist, start=1)
-                ),
-                field_cap,
-            ),
-            inline=False,
-        )
+    if open_event:
+        embed.set_image(url=ROSTER_BANNER_URL)
 
+    # The footer only says what to do next, or how the event ended.
     if completed:
-        suffix = " • " + i18n.t("event.completed_suffix", lang)
-    elif full and not cancelled:
-        suffix = " • " + i18n.t("event.full", lang)
+        footer = i18n.t("event.completed_suffix", lang)
+    elif cancelled:
+        footer = ""
+    elif full:
+        footer = i18n.t("event.full", lang) + " · " + i18n.t("event.tap_below", lang)
     else:
-        suffix = ""
-    embed.set_footer(
-        text=i18n.t(
-            "event.footer_created_by", lang, name=event["creator_name"], suffix=suffix
-        )
-    )
+        footer = i18n.t("event.tap_below", lang)
+    if footer:
+        embed.set_footer(text=footer[:1].upper() + footer[1:])
     return embed
 
 

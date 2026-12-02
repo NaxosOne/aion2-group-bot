@@ -405,6 +405,51 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
         )
         await self.conn.commit()
 
+    async def rekey_event(self, old_message_id: int, new_message_id: int) -> None:
+        """Moves an event, its sign-ups and its check-in answers to a new message.
+
+        An event is keyed by its Discord message, so reposting it (the old
+        message cannot be edited into the current layout) means re-keying every
+        row that names it. The three tables move in one script, which runs as a
+        single step on the database thread: no other coroutine can see or
+        commit a half-moved event, and a failure leaves it on its old message.
+        """
+        old, new = int(old_message_id), int(new_message_id)
+        try:
+            await self.conn.executescript(
+                f"""BEGIN IMMEDIATE;
+                    UPDATE events  SET message_id = {new} WHERE message_id = {old};
+                    UPDATE signups SET message_id = {new} WHERE message_id = {old};
+                    UPDATE rsvp    SET message_id = {new} WHERE message_id = {old};
+                    COMMIT;"""
+            )
+        except Exception:
+            await self.conn.rollback()
+            raise
+
+    async def adopt_stragglers(self, old_message_id: int, new_message_id: int) -> None:
+        """Carries over rows written under an event's old message after it moved.
+
+        A click already in flight when the event was re-keyed still writes with
+        the id it started with. Those rows follow the event; one that would
+        duplicate a row already on the new message is dropped instead.
+        """
+        old, new = int(old_message_id), int(new_message_id)
+        try:
+            await self.conn.executescript(
+                f"""BEGIN IMMEDIATE;
+                    UPDATE OR IGNORE signups SET message_id = {new}
+                        WHERE message_id = {old};
+                    UPDATE OR IGNORE rsvp SET message_id = {new}
+                        WHERE message_id = {old};
+                    DELETE FROM signups WHERE message_id = {old};
+                    DELETE FROM rsvp WHERE message_id = {old};
+                    COMMIT;"""
+            )
+        except Exception:
+            await self.conn.rollback()
+            raise
+
     async def get_panel(self, guild_id: int) -> "tuple[int, int] | None":
         """The (channel_id, message_id) of the guild's panel, or None if unset."""
         async with self.conn.execute(

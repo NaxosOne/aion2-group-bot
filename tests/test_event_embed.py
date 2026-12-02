@@ -35,9 +35,55 @@ def party_text(embed) -> str:
     return "\n".join(field.value for field in embed.fields)
 
 
-def test_needs_summary_lists_the_open_roles():
+def test_the_header_is_the_time_and_the_officers_note_only():
+    event = {
+        **EVENT,
+        "starts_at": 1_800_000_000,
+        "description": "Please do #character-register first\nBring pots",
+    }
+    embed = build_event_embed(event, [signup(10, "tank")])
+    assert embed.description == (
+        "🕘 **<t:1800000000:F>** · <t:1800000000:R>\n"
+        "**Note:** Please do #character-register first\n"
+        "Bring pots"
+    )
+    # The buttons already show the open seats, and the title's emoji the type.
+    assert "Still looking for" not in embed.description
+    assert "Dungeon" not in embed.description
+
+
+def test_the_note_label_keeps_the_officers_own_formatting():
+    def note(text):
+        event = {**EVENT, "description": text}
+        return build_event_embed(event, []).description
+
+    assert note("# Please do #character-register first\n- Chanters: Support") == (
+        "# **Note:** Please do #character-register first\n- Chanters: Support"
+    )
+    assert note("- Gladiators tank first") == "**Note:**\n- Gladiators tank first"
+
+
+def test_an_event_with_no_time_and_no_note_has_no_header_text():
+    assert build_event_embed(EVENT, []).description is None
+
+
+def test_the_columns_are_headed_by_their_buttons_colours():
     embed = build_event_embed(EVENT, [signup(10, "tank")])
-    assert "Still looking for:" in (embed.description or "")
+    assert [f.name for f in embed.fields[:3]] == [
+        "🟦 TANK · 1/1",
+        "🟩 HEAL · 0/1",
+        "🟥 DPS · 0/3",
+    ]
+    assert all(f.inline for f in embed.fields[:3])
+
+
+def test_the_footer_points_at_the_buttons_below():
+    embed = build_event_embed(EVENT, [])
+    assert embed.footer.text == "Tap your role below 👇"  # no "Created by"
+    done = build_event_embed({**EVENT, "status": "done"}, [])
+    assert done.footer.text == "All done 🎉"
+    cancelled = build_event_embed({**EVENT, "status": "cancelled"}, [])
+    assert cancelled.footer.text is None
 
 
 def test_open_seats_are_shown_in_role_fields():
@@ -45,7 +91,7 @@ def test_open_seats_are_shown_in_role_fields():
     assert "♡ *open*" in party_text(embed)
 
 
-def test_full_standard_party_has_no_needs_summary():
+def test_a_full_standard_party_shows_no_open_seats():
     full = [
         signup(1, "tank"),
         signup(2, "heal"),
@@ -54,13 +100,7 @@ def test_full_standard_party_has_no_needs_summary():
         signup(5, "dps"),
     ]
     embed = build_event_embed(EVENT, full)
-    assert "Still looking for" not in (embed.description or "")
     assert "open" not in party_text(embed)
-
-
-def test_cancelled_event_has_no_needs_summary():
-    embed = build_event_embed({**EVENT, "status": "cancelled"}, [signup(10, "tank")])
-    assert "Still looking for" not in (embed.description or "")
 
 
 def test_a_big_waitlist_stays_within_the_discord_field_limit():
@@ -95,29 +135,33 @@ def test_multi_group_event_renders_one_field_per_group():
     assert "<@1>" in text and "<@5>" in text
 
 
-def test_the_chosen_character_is_named():
+def test_the_in_game_name_is_shown_when_it_differs():
     embed = build_event_embed(EVENT, [signup(10, "tank", "Kratos", "Templar")])
-    assert "*Kratos (Templar)*" in party_text(embed)
+    assert "<@10> · Kratos" in party_text(embed)
+
+
+def test_the_in_game_name_is_left_out_when_it_matches_the_discord_name():
+    embed = build_event_embed(EVENT, [signup(10, "tank", "M10", "Templar")])
+    assert "· M10" not in party_text(embed)
+
+
+def test_a_class_without_a_server_icon_is_written_out():
+    # Seia: the Aion 2 icons, or else the class in words; never a pictograph.
+    embed = build_event_embed(EVENT, [signup(10, "tank", "Kratos", "Templar")])
+    line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
+    assert line == "<@10> · Kratos · *Templar*"
+    assert config.CLASS_EMOJI["Templar"] not in line
 
 
 def test_falls_back_to_the_main_class_when_no_character_was_picked():
-    # Signed up before the character menus existed, or straight from a profile
-    # with a single character: the main's class still shows.
     embed = build_event_embed(EVENT, [signup(10, "tank")], {10: "Templar"})
-    text = party_text(embed)
-    assert "*Templar*" in text and "(" not in text.split("*Templar*")[0][-3:]
+    assert "<@10> · *Templar*" in party_text(embed)
 
 
 def test_a_member_without_a_profile_is_listed_plainly():
     embed = build_event_embed(EVENT, [signup(10, "tank")])
     line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
-    assert line == "• <@10>"
-
-
-def test_open_parties_name_characters_too():
-    event = {**EVENT, "compo": COMPO_OPEN}
-    embed = build_event_embed(event, [signup(10, "dps", "Loki", "Assassin")])
-    assert "*Loki (Assassin)*" in party_text(embed)
+    assert line == "<@10>"
 
 
 def test_rows_missing_the_column_do_not_break_the_embed():
@@ -127,54 +171,40 @@ def test_rows_missing_the_column_do_not_break_the_embed():
     assert "*Cleric*" in party_text(embed)
 
 
-def test_the_class_icon_leads_the_party_line():
-    embed = build_event_embed(EVENT, [signup(10, "tank", "Kratos", "Templar")])
-    icon = config.CLASS_EMOJI["Templar"]
-    assert f"{icon} *Kratos (Templar)*" in party_text(embed)
-
-
-def test_the_icon_shows_on_the_main_class_fallback_too():
-    embed = build_event_embed(EVENT, [signup(10, "tank")], {10: "Cleric"})
-    assert f"{config.CLASS_EMOJI['Cleric']} *Cleric*" in party_text(embed)
-
-
-def test_a_class_with_no_icon_renders_without_one():
-    # /profile set accepts free text, so a class may have no configured icon.
-    embed = build_event_embed(EVENT, [signup(10, "tank", "Kratos", "Homebrew")])
+def test_open_party_lines_lead_with_the_role_icon():
+    event = {**EVENT, "compo": COMPO_OPEN}
+    embed = build_event_embed(event, [signup(10, "dps", "Loki", "Assassin")])
     line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
-    assert line == "• <@10> — *Kratos (Homebrew)*"
+    assert line == f"{ROLE_EMOJI['dps']} <@10> · Loki · *Assassin*"
 
 
-def test_the_waitlist_shows_icons_as_well():
+def test_waiting_players_sit_under_their_own_role_numbered_in_line():
     full = [signup(i, "tank", f"C{i}", "Templar") for i in range(1, 4)]
     embed = build_event_embed(EVENT, full)
-    waitlisted = [f for f in embed.fields if "Waitlist" in f.name]
-    assert waitlisted and config.CLASS_EMOJI["Templar"] in waitlisted[0].value
-
-
-def test_a_class_icon_is_not_repeated_next_to_the_same_role_icon():
-    # Unicode defaults: Templar and Tank are both 🛡️. On an open-party line,
-    # which already starts with the role icon, the class icon is dropped.
-    event = {**EVENT, "compo": COMPO_OPEN}
-    embed = build_event_embed(event, [signup(10, "tank", "Kratos", "Templar")])
-    line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
-    assert line == f"• {config.CLASS_EMOJI['Templar']} <@10> — *Kratos (Templar)*"
-
-
-def test_a_different_class_icon_is_kept_next_to_the_role_icon():
-    event = {**EVENT, "compo": COMPO_OPEN}
-    embed = build_event_embed(event, [signup(10, "dps", "Zed", "Ranger")])
-    line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
-    assert line == (
-        f"• {ROLE_EMOJI['dps']} <@10> — {config.CLASS_EMOJI['Ranger']} *Zed (Ranger)*"
+    assert embed.fields[0].value == (
+        "<@1> · C1 · *Templar*\n"
+        "⏳ 1. <@2> · C2 · *Templar*\n"
+        "⏳ 2. <@3> · C3 · *Templar*"
     )
+    # No separate waitlist section on an event with role columns.
+    assert len(embed.fields) == 3
+
+
+def test_an_open_party_still_lists_its_waitlist_on_one_line():
+    event = {**EVENT, "compo": COMPO_OPEN, "size": 1}
+    embed = build_event_embed(event, [signup(1, "dps"), signup(2, "tank")])
+    assert embed.fields[-1].value == "⏳ **Waitlist (1)** · 1. <@2>"
+
+
+def test_the_post_has_no_author_line_above_the_title():
+    assert build_event_embed(EVENT, []).author.name is None
 
 
 def test_field_names_follow_the_language():
-    full = [signup(i, "tank", f"C{i}", "Templar") for i in range(1, 4)]
-    embed = build_event_embed(EVENT, full, lang="fr")
-    names = [f.name for f in embed.fields]
-    assert any("Liste d'attente" in n for n in names)
+    event = {**EVENT, "compo": COMPO_OPEN, "size": 1}
+    embed = build_event_embed(event, [signup(1, "dps"), signup(2, "dps")], lang="fr")
+    text = [f.name + f.value for f in embed.fields]
+    assert any("Liste d'attente" in t for t in text)
 
 
 def test_cancelled_prefix_is_translated():

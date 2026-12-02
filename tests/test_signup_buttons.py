@@ -22,16 +22,22 @@ def _rows(view) -> dict:
     return rows
 
 
-def test_listing_has_two_rows_of_buttons_in_the_agreed_order():
+def test_listing_has_one_row_of_buttons_and_staff_tools_stay_answerable():
     async def build():
-        return SignupView("en")
+        return SignupView("en"), SignupView("en", all_handlers=True)
 
-    view = asyncio.run(build())
-    assert _rows(view) == {
+    posted, registered = asyncio.run(build())
+    # What members see on a post: the three roles, Leave and the staff gear.
+    assert _rows(posted) == {
+        0: ["aion2:tank", "aion2:heal", "aion2:dps", "aion2:leave", "aion2:staff"],
+    }
+    # What the bot answers after a restart: older posts still show the four
+    # staff buttons, so their handlers stay registered.
+    assert _rows(registered) == {
         0: ["aion2:tank", "aion2:heal", "aion2:dps", "aion2:leave", "aion2:staff"],
         1: ["aion2:done", "aion2:cancel", "aion2:edit", "aion2:queue"],
     }
-    done = next(c for c in view.children if c.custom_id == "aion2:done")
+    done = next(c for c in registered.children if c.custom_id == "aion2:done")
     assert done.label == "Complete event"
     assert done.style is discord.ButtonStyle.secondary
 

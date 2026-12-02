@@ -5,8 +5,10 @@ same way; both /away and the "Report an absence" button register an absence
 the same way. The logic lives here once.
 """
 
+import functools
 import logging
 from datetime import datetime
+from typing import NamedTuple
 
 import discord
 
@@ -15,7 +17,7 @@ from .utils.mentions import ping_permitted
 from .utils.permissions import member_is_moderator
 from .utils.threads import event_thread_name
 from .utils.time_parse import ParseError, parse_when_or_date
-from .views_common import deliver_event_post, fetch_other_open_runs
+from .views_common import EVENT_LOCKS, deliver_event_post, refresh_event_message
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +61,9 @@ async def post_event(
             event["guild_id"], event["activity"]
         )
         event["emoji"] = event_type["emoji"] if event_type is not None else None
-    other_runs = await fetch_other_open_runs(client.db, event["guild_id"])
+    guild = getattr(channel, "guild", None) or (
+        client.get_guild(event["guild_id"]) if hasattr(client, "get_guild") else None
+    )
     # Send the message first so we know its ID, which is our key.
     message = await deliver_event_post(
         channel.send,
@@ -68,8 +72,8 @@ async def post_event(
         {},
         lang,
         first=True,
-        other_runs=other_runs,
         ping_role=ping_role,
+        guild=guild,
     )
     try:
         await client.db.create_event(message_id=message.id, **event)
@@ -84,6 +88,136 @@ async def post_event(
         raise
     await _open_event_thread(message, event["title"], lang)
     return message
+
+
+class Reposted(NamedTuple):
+    """The outcome of `repost_event`."""
+
+    message: "discord.Message"  # the new post
+    old_deleted: bool  # False when the replaced message could not be removed
+
+
+async def repost_event(client, event) -> "Reposted | None":
+    """Replaces an event's message with a freshly posted one, keeping its data.
+
+    For posts stuck in a layout Discord will not let the bot edit away (the
+    Components v2 cards): the event is posted again as the current embed, its
+    sign-ups, waitlist order and check-in answers move to the new message, and
+    the old one is deleted. Nobody is pinged or notified. Returns None when
+    the event is gone or no longer open.
+
+    Order matters. The new message goes out first and is taken down again if
+    the move fails, so a failure leaves the event exactly where it was. The
+    old message is only deleted once the event no longer points at it: a
+    deleted event message cancels its event (see Groups.on_raw_message_delete).
+    The event lock is held for the database move alone, never across a call to
+    Discord, so a member clicking meanwhile is not kept waiting.
+    """
+    db = client.db
+    old_id = event["message_id"]
+    fresh = await db.get_event(old_id)
+    if fresh is None or fresh["status"] != "open":
+        return None
+    channel = client.get_channel(fresh["channel_id"])
+    if channel is None:
+        channel = await client.fetch_channel(fresh["channel_id"])
+    guild = getattr(channel, "guild", None) or client.get_guild(fresh["guild_id"])
+    lang = await i18n.resolve_lang(db, guild)
+    signups = await db.get_signups(old_id)
+    classes = await db.get_main_classes(
+        fresh["guild_id"], [s["user_id"] for s in signups]
+    )
+    message = await deliver_event_post(
+        functools.partial(channel.send, silent=True),
+        fresh,
+        signups,
+        classes,
+        lang,
+        first=True,
+        guild=guild,
+    )
+    log.info("Moving event %s to its new post %s", old_id, message.id)
+
+    still_open = True
+    try:
+        async with EVENT_LOCKS[old_id]:
+            current = await db.get_event(old_id)
+            still_open = current is not None and current["status"] == "open"
+            if still_open:
+                await db.rekey_event(old_id, message.id)
+    except Exception:
+        log.exception("Could not move event %s to message %s", old_id, message.id)
+        await _delete_quietly(message)
+        raise
+    if not still_open:  # completed or cancelled while the new post went out
+        await _delete_quietly(message)
+        return None
+
+    old_deleted = True
+    try:
+        await channel.get_partial_message(old_id).delete()
+    except discord.NotFound:
+        pass
+    except discord.HTTPException:
+        # Its buttons now answer "this event no longer exists"; the sign-ups
+        # are safe on the new post either way.
+        old_deleted = False
+        log.warning("Could not delete the replaced event message %s", old_id)
+
+    # A click that was already waiting on the old post when the event moved
+    # still wrote under the old id. Taking the lock again waits those out.
+    async with EVENT_LOCKS[old_id]:
+        await db.adopt_stragglers(old_id, message.id)
+    EVENT_LOCKS.pop(old_id, None)
+
+    moved = await db.get_event(message.id)
+    if moved is not None:
+        try:  # show anyone who joined or left while the move was under way
+            await refresh_event_message(client, moved)
+        except discord.HTTPException:
+            pass
+    await _carry_event_thread(client, channel, old_id, message, fresh["title"], lang)
+    return Reposted(message, old_deleted)
+
+
+async def _delete_quietly(message) -> None:
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+
+
+async def _carry_event_thread(
+    client, channel, old_id: int, message, title: str, lang: str
+) -> None:
+    """Keeps one discussion thread per event across a repost (best-effort).
+
+    A thread belongs to the message it was started from, so the old thread
+    cannot move to the new post. Opening a second one would split the chat, so
+    an existing thread is kept and told where the sign-up went; only an event
+    that never had a thread gets a new one.
+    """
+    guild = getattr(channel, "guild", None)
+    thread = guild.get_thread(old_id) if guild is not None else None
+    if thread is None:
+        try:
+            found = await client.fetch_channel(old_id)
+        except discord.HTTPException:
+            found = None
+        thread = found if isinstance(found, discord.Thread) else None
+    if thread is None:
+        await _open_event_thread(message, title, lang)
+        return
+    if thread.archived:
+        return  # a chat that went quiet is not woken up for a housekeeping note
+    try:
+        await thread.send(
+            i18n.t("event.thread_moved", lang, link=message.jump_url),
+            allowed_mentions=discord.AllowedMentions.none(),
+            silent=True,
+        )
+    except discord.HTTPException:
+        pass
 
 
 async def publish_event(

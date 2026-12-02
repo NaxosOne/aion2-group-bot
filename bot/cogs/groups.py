@@ -21,6 +21,7 @@ from ..utils.text import truncate_field
 from ..utils.time_parse import ParseError, parse_when
 from ..utils.voice import voice_channel_name, voice_due, voice_is_stale
 from ..views import RSVPView
+from ..views_common import EVENT_LOCKS
 
 # A temporary voice channel is cleaned up this long after the event's start
 # even if nobody pressed Done.
@@ -401,15 +402,23 @@ class Groups(commands.Cog):
                 i18n.t("rsvp.nobody_signed_up", lang), ephemeral=True
             )
             return
-        try:
-            prompt = await self._send_rsvp(ev, party, waitlist)
-        except discord.HTTPException:
-            await interaction.response.send_message(
-                i18n.t("rsvp.post_failed", lang), ephemeral=True
-            )
-            return
-        await self.bot.db.mark_rsvp_sent(ev["message_id"])
-        await self.bot.db.set_rsvp_prompt_id(ev["message_id"], prompt.id)
+        # Under the event lock, so the event cannot move to another message
+        # (see actions.repost_event) between posting the prompt and saving it.
+        async with EVENT_LOCKS[ev["message_id"]]:
+            if await self.bot.db.get_event(ev["message_id"]) is None:
+                await interaction.response.send_message(
+                    i18n.t("rsvp.not_found_here", lang), ephemeral=True
+                )
+                return
+            try:
+                prompt = await self._send_rsvp(ev, party, waitlist)
+            except discord.HTTPException:
+                await interaction.response.send_message(
+                    i18n.t("rsvp.post_failed", lang), ephemeral=True
+                )
+                return
+            await self.bot.db.mark_rsvp_sent(ev["message_id"])
+            await self.bot.db.set_rsvp_prompt_id(ev["message_id"], prompt.id)
         await interaction.response.send_message(
             i18n.t("rsvp.posted", lang, link=prompt.jump_url), ephemeral=True
         )
@@ -422,26 +431,32 @@ class Groups(commands.Cog):
         now = int(time.time())
         events = await self.bot.db.events_to_rsvp(now, config.RSVP_MINUTES * 60)
         for ev in events:
-            # Atomic claim (posted at most once): skip if cancelled/completed
-            # or already claimed between the due-query and now.
-            if not await self.bot.db.mark_rsvp_sent(ev["message_id"]):
-                continue
-            if ev["starts_at"] < now:
-                continue  # already started: nothing to ask
-            try:
-                signups = await self.bot.db.get_signups(ev["message_id"])
-                party, waitlist = assign(ev["compo"], ev["size"], signups)
-                if not party:
-                    continue  # nobody signed up
-                # Re-read right before sending: a cancellation landing after the
-                # claim must not still ping the party for a cancelled event.
-                event = await self.bot.db.get_event(ev["message_id"])
-                if event is None or event["status"] != "open":
-                    continue
-                prompt = await self._send_rsvp(event, party, waitlist)
-                await self.bot.db.set_rsvp_prompt_id(event["message_id"], prompt.id)
-            except discord.HTTPException:
-                pass  # channel deleted or permissions revoked: skip
+            # Under the event lock, so the event cannot move to another message
+            # (see actions.repost_event) between the claim and saving the prompt.
+            async with EVENT_LOCKS[ev["message_id"]]:
+                await self._post_due_rsvp(ev, now)
+
+    async def _post_due_rsvp(self, ev, now: int) -> None:
+        # Atomic claim (posted at most once): skip if cancelled/completed
+        # or already claimed between the due-query and now.
+        if not await self.bot.db.mark_rsvp_sent(ev["message_id"]):
+            return
+        if ev["starts_at"] < now:
+            return  # already started: nothing to ask
+        try:
+            signups = await self.bot.db.get_signups(ev["message_id"])
+            party, waitlist = assign(ev["compo"], ev["size"], signups)
+            if not party:
+                return  # nobody signed up
+            # Re-read right before sending: a cancellation landing after the
+            # claim must not still ping the party for a cancelled event.
+            event = await self.bot.db.get_event(ev["message_id"])
+            if event is None or event["status"] != "open":
+                return
+            prompt = await self._send_rsvp(event, party, waitlist)
+            await self.bot.db.set_rsvp_prompt_id(event["message_id"], prompt.id)
+        except discord.HTTPException:
+            pass  # channel deleted or permissions revoked: skip
 
     @rsvp_prompts.before_loop
     async def _wait_ready_rsvp(self):
@@ -527,16 +542,19 @@ class Groups(commands.Cog):
             category = guild.get_channel(category_id)
             if not isinstance(category, discord.CategoryChannel):
                 continue
-            # Claim atomically so two ticks can't create the channel twice.
-            if not await self.bot.db.mark_voice_created(ev["message_id"]):
-                continue
-            try:
-                channel = await guild.create_voice_channel(
-                    voice_channel_name(ev["title"]), category=category
-                )
-            except discord.HTTPException:
-                continue  # missing Manage Channels or similar: skip
-            await self.bot.db.set_voice_channel(ev["message_id"], channel.id)
+            # Under the event lock, so the event cannot move to another message
+            # (see actions.repost_event) between the claim and saving the channel.
+            async with EVENT_LOCKS[ev["message_id"]]:
+                # Claim atomically so two ticks can't create the channel twice.
+                if not await self.bot.db.mark_voice_created(ev["message_id"]):
+                    continue
+                try:
+                    channel = await guild.create_voice_channel(
+                        voice_channel_name(ev["title"]), category=category
+                    )
+                except discord.HTTPException:
+                    continue  # missing Manage Channels or similar: skip
+                await self.bot.db.set_voice_channel(ev["message_id"], channel.id)
 
     async def _cleanup_stale_voice(self, now: int):
         events = await self.bot.db.events_with_stale_voice(now, VOICE_CLEANUP_GRACE)

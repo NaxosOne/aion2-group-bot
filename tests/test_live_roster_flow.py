@@ -58,7 +58,7 @@ def _buttons(view: EventLayoutView) -> list[ui.Button]:
 # ----- 1. Action-first EventLayoutView -----
 
 
-def test_layout_pairs_each_role_button_with_its_own_roster_section():
+def test_layout_lists_each_role_and_groups_every_button_at_the_bottom():
     signups = [
         {
             "user_id": 1,
@@ -102,27 +102,14 @@ def test_layout_pairs_each_role_button_with_its_own_roster_section():
     view = asyncio.run(build())
     assert view.total_children_count <= 40
 
-    # Each role section carries its own button right beside its roster.
-    sections = [c for c in view.children[0].children if isinstance(c, ui.Section)]
-    assert len(sections) == 3
-    assert [s.accessory.custom_id for s in sections] == [
-        "aion2:tank",
-        "aion2:heal",
-        "aion2:dps",
-    ]
-    assert "**Tank** · 2/2" in sections[0].children[0].content
-    assert "**Support** · 1/4" in sections[1].children[0].content
-    assert "**DPS** · 0/4" in sections[2].children[0].content
+    # Rosters are plain text blocks; no button sits beside a role section.
+    assert not [c for c in view.children[0].children if isinstance(c, ui.Section)]
+    all_text = "\n".join(_texts(view))
+    assert "**Tank** · 2/2" in all_text
+    assert "**Support** · 1/4" in all_text
+    assert "**DPS** · 0/4" in all_text
 
-    # Full role turns grey (waitlist); open roles stay coloured with counts.
-    assert sections[0].accessory.label == "Tank · waitlist"
-    assert sections[0].accessory.style is discord.ButtonStyle.secondary
-    assert sections[1].accessory.label == "Support · 3 open"
-    assert sections[1].accessory.style is discord.ButtonStyle.success
-    assert sections[2].accessory.label == "DPS · 4 open"
-    assert sections[2].accessory.style is discord.ButtonStyle.danger
-
-    # Bottom action row has only Leave + the quiet staff gear icon.
+    # Every button sits together in one row at the bottom.
     buttons = _buttons(view)
     assert [b.custom_id for b in buttons] == [
         "aion2:tank",
@@ -131,6 +118,14 @@ def test_layout_pairs_each_role_button_with_its_own_roster_section():
         "aion2:leave",
         "aion2:staff",
     ]
+    tank, heal, dps = buttons[:3]
+    # Full role turns grey (waitlist); open roles stay coloured with counts.
+    assert tank.label == "Tank · waitlist"
+    assert tank.style is discord.ButtonStyle.secondary
+    assert heal.label == "Support · 3 open"
+    assert heal.style is discord.ButtonStyle.success
+    assert dps.label == "DPS · 4 open"
+    assert dps.style is discord.ButtonStyle.danger
 
     all_text = "\n".join(_texts(view))
     assert "· Gwen" in all_text  # differing IGN shown
@@ -412,7 +407,7 @@ def test_fetch_other_open_runs_excludes_current_event_and_counts_open_spots(tmp_
     asyncio.run(go())
 
 
-def test_app_emoji_sync_caches_kk_and_cleans_up_leftover_avatars():
+def test_startup_only_removes_the_old_avatar_test_emojis():
     class _Emoji:
         def __init__(self, name):
             self.name = name
@@ -421,34 +416,94 @@ def test_app_emoji_sync_caches_kk_and_cleans_up_leftover_avatars():
         async def delete(self):
             self.deleted = True
 
-        def __str__(self):
-            return f"<:{self.name}:1>"
+    avatar = _Emoji("kka_12345")
+    # The drawn class icons are no longer used, but posts made before this
+    # change still show them, so they are left alone.
+    drawn, other = _Emoji("kk_cleric"), _Emoji("sushiiba_wave")
 
-    kept = _Emoji("kk_cleric")
-    old_avatar = _Emoji("kka_12345")
-    created = []
+    shield = _Emoji("kk_tank")
 
     class _Client:
         async def fetch_application_emojis(self):
-            return [kept, old_avatar]
+            return [avatar, drawn, other, shield]
 
-        async def create_application_emoji(self, *, name, image):
-            e = _Emoji(name)
-            created.append(name)
-            return e
+    try:
+        count = asyncio.run(app_emojis.sync_application_emojis(_Client()))
+        assert count == 1
+        assert avatar.deleted is True
+        assert drawn.deleted is False and other.deleted is False
+        # The role buttons keep their shield / cross / sword icons.
+        assert app_emojis.role_emoji("tank") is shield
+    finally:
+        app_emojis.set_role_icons({})
 
-    async def go():
-        try:
-            count = await app_emojis.sync_application_emojis(_Client())
-            assert old_avatar.deleted is True
-            assert count >= 11
-            assert str(app_emojis.class_emoji("Cleric")) == "<:kk_cleric:1>"
-            assert "kk_tank" in created
-            assert "kk_cleric" not in created
-        finally:
-            app_emojis.clear_cache()
 
-    asyncio.run(go())
+def test_class_icons_come_from_the_servers_own_aion_emojis(monkeypatch):
+    server = [
+        SimpleNamespace(name="Asmodian", available=True),
+        SimpleNamespace(name="Templar", available=True),
+        SimpleNamespace(name="Spiritmaster", available=True),
+        SimpleNamespace(name="kk_cleric", available=True),
+        SimpleNamespace(name="Cleric", available=True),
+        SimpleNamespace(name="Aion2_Ranger", available=True),
+        SimpleNamespace(name="glad", available=True),
+        SimpleNamespace(name="Sorcerer", available=False),
+        SimpleNamespace(name="Chanter", is_usable=lambda: False),
+    ]
+    guild = SimpleNamespace(emojis=server)
+    default = app_emojis.config.CLASS_EMOJI
+
+    assert app_emojis.class_emoji("Templar", guild=guild) is server[1]
+    assert app_emojis.class_emoji("Spiritmaster", guild=guild) is server[2]
+    # Leftover prototype emojis are never picked over the server's own icon.
+    assert app_emojis.class_emoji("Cleric", guild=guild) is server[4]
+    # Only exact names count: look-alikes are ignored.
+    assert app_emojis.class_emoji("Ranger", guild=guild) == default["Ranger"]
+    # No server icon for a class falls back to the configured default.
+    assert app_emojis.class_emoji("Gladiator", guild=guild) == default["Gladiator"]
+    # An emoji the bot cannot show (removed, or kept for other roles) is skipped.
+    assert app_emojis.class_emoji("Sorcerer", guild=guild) == default["Sorcerer"]
+    assert app_emojis.class_emoji("Chanter", guild=guild) == default["Chanter"]
+    # Without a guild (DMs, tests) the configured default is used.
+    assert app_emojis.class_emoji("Templar") == default["Templar"]
+
+    # The server's own icon wins even over a custom emoji left in the settings.
+    monkeypatch.setitem(default, "Templar", "<:kk_templar:42>")
+    assert app_emojis.class_emoji("Templar", guild=guild) is server[1]
+    assert app_emojis.class_emoji("Templar") == "<:kk_templar:42>"
+
+
+def test_a_real_server_emoji_works_on_buttons_and_dropdowns():
+    emoji = discord.Emoji(
+        guild=SimpleNamespace(id=1),
+        # Just enough of the bot's state for discord.py to find the server.
+        state=SimpleNamespace(
+            _get_guild=lambda _id: SimpleNamespace(unavailable=False, me=None)
+        ),
+        data={
+            "id": "1564537277982572654",
+            "name": "Templar",
+            "require_colons": True,
+            "managed": False,
+            "animated": False,
+            "available": True,
+            "roles": [],
+        },
+    )
+    guild = SimpleNamespace(emojis=(emoji,))
+    option = views_common.character_option(
+        {"id": 3, "char_name": "Kael", "char_class": "Templar", "role": "tank"},
+        guild=guild,
+    )
+    sent = option.to_dict()["emoji"]
+    assert (sent["id"], sent["name"]) == (1564537277982572654, "Templar")
+
+    async def build():
+        return QuickClassView(_sample_event(), "tank", "en", guild=guild)
+
+    view = asyncio.run(build())
+    templar = next(c for c in view.children if c.label == "Templar")
+    assert templar.emoji.id == 1564537277982572654
 
 
 def _async(val):

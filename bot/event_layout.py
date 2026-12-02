@@ -56,15 +56,11 @@ def member_line(
     prefix: str = "",
     role_suffix: str = "",
     fallback_role_icon: bool = False,
+    guild=None,
 ) -> str:
-    """One player line with at most one icon (class emblem), mention, and IGN.
-
-    Character name is printed only when it differs from the member's Discord
-    display name, keeping the roster scannable while giving raid leaders the
-    in-game name needed for invites.
-    """
+    """One player line with Aion 2 class icon, mention, IGN, and class text."""
     char_class = _row_get(signup, "char_class") or classes.get(signup["user_id"])
-    emblem = app_emojis.class_emoji(char_class)
+    emblem = app_emojis.class_emoji(char_class, guild=guild)
     if not emblem and fallback_role_icon:
         emblem = app_emojis.role_emoji(signup["role"])
 
@@ -81,6 +77,8 @@ def member_line(
     display_name = _row_get(signup, "display_name") or ""
     if char_name and char_name.casefold() != display_name.casefold():
         parts.append(f"· {char_name}")
+    if char_class:
+        parts.append(f"({char_class})")
     if role_suffix:
         parts.append(f"· {role_suffix}")
     return " ".join(parts)
@@ -126,6 +124,7 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
         *,
         other_runs: list[tuple[str, str, int]] | None = None,
         ping_mention: str | None = None,
+        guild=None,
         on_role: Callable[[discord.Interaction, str], Coroutine[Any, Any, None]]
         | None = None,
         on_leave: Callable[[discord.Interaction], Coroutine[Any, Any, None]]
@@ -187,86 +186,22 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
         section_cap = max(300, LAYOUT_TEXT_BUDGET // max(1, section_count))
 
         if slots is not None:
-            # Role-seated events: pair each role's live roster directly with
-            # its own join button (Section + Button accessory) so nobody can
-            # mix up which button belongs to which role.
             by_role = {role: [s for s in party if s["role"] == role] for role in ROLES}
             for role in ROLES:
                 members = by_role[role]
                 label = seat_label(role, event["compo"])
                 role_icon = app_emojis.role_emoji(role)
                 heading_line = f"{role_icon} **{label}** · {len(members)}/{slots[role]}"
-                lines = [heading_line] + [member_line(s, classes) for s in members]
-                text_block = ui.TextDisplay(
-                    truncate_field("\n".join(lines), section_cap)
-                )
+                lines = [heading_line] + [
+                    member_line(s, classes, guild=guild) for s in members
+                ]
                 box.add_item(
                     ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small)
                 )
-                if open_event:
-                    free = max(0, slots[role] - len(members))
-                    style = (
-                        _ROLE_STYLES[role]
-                        if free > 0
-                        else discord.ButtonStyle.secondary
-                    )
-                    btn = _ActionButton(
-                        handler=(
-                            (lambda i, r=role: on_role(i, r))
-                            if on_role is not None
-                            else None
-                        ),
-                        label=_role_button_label(role, event["compo"], free, lang)[:80],
-                        emoji=role_icon or None,
-                        style=style,
-                        custom_id=f"aion2:{role}",
-                    )
-                    box.add_item(ui.Section(text_block, accessory=btn))
-                else:
-                    box.add_item(text_block)
+                box.add_item(
+                    ui.TextDisplay(truncate_field("\n".join(lines), section_cap))
+                )
         else:
-            # Open events (no per-role caps): single action bar above the roster.
-            if open_event:
-                row = ui.ActionRow()
-                for role in ROLES:
-                    style = (
-                        _ROLE_STYLES[role]
-                        if not full
-                        else discord.ButtonStyle.secondary
-                    )
-                    row.add_item(
-                        _ActionButton(
-                            handler=(
-                                (lambda i, r=role: on_role(i, r))
-                                if on_role is not None
-                                else None
-                            ),
-                            label=_role_button_label(role, event["compo"], None, lang)[
-                                :80
-                            ],
-                            emoji=app_emojis.role_emoji(role) or None,
-                            style=style,
-                            custom_id=f"aion2:{role}",
-                        )
-                    )
-                row.add_item(
-                    _ActionButton(
-                        handler=on_leave,
-                        label=i18n.t("signup.btn_leave", lang),
-                        style=discord.ButtonStyle.secondary,
-                        custom_id="aion2:leave",
-                    )
-                )
-                row.add_item(
-                    _ActionButton(
-                        handler=on_staff,
-                        emoji="⚙️",
-                        style=discord.ButtonStyle.secondary,
-                        custom_id="aion2:staff",
-                    )
-                )
-                box.add_item(row)
-
             if groups > 1:
                 group_size = max(1, size // groups)
                 group_blocks = []
@@ -276,7 +211,7 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
                     group_name = i18n.t("event.group", lang, n=index)
                     head = f"⚔️ **{group_name}** · {len(members)}/{group_size}"
                     body = [
-                        member_line(s, classes, fallback_role_icon=True)
+                        member_line(s, classes, fallback_role_icon=True, guild=guild)
                         for s in members
                     ]
                     group_blocks.append("\n".join([head] + (body or ["*—*"])))
@@ -294,7 +229,8 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
             else:
                 head = f"👥 **{i18n.t('event.party', lang)}** · {len(party)}/{size}"
                 lines = [head] + [
-                    member_line(s, classes, fallback_role_icon=True) for s in party
+                    member_line(s, classes, fallback_role_icon=True, guild=guild)
+                    for s in party
                 ]
                 box.add_item(
                     ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small)
@@ -313,6 +249,7 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
                     role_suffix=seat_label(s["role"], event["compo"])
                     if slots is not None
                     else "",
+                    guild=guild,
                 )
                 for n, s in enumerate(waitlist, start=1)
             ]
@@ -323,12 +260,42 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
                 ui.TextDisplay(truncate_field("\n".join(wait_lines), section_cap))
             )
 
-        if open_event and slots is not None:
+        # All buttons grouped together in one row at the bottom.
+        if open_event:
             box.add_item(
                 ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small)
             )
-            footer_row = ui.ActionRow()
-            footer_row.add_item(
+            by_role = {role: [s for s in party if s["role"] == role] for role in ROLES}
+            action_row = ui.ActionRow()
+            for role in ROLES:
+                if slots is not None:
+                    free = max(0, slots[role] - len(by_role[role]))
+                    style = (
+                        _ROLE_STYLES[role]
+                        if free > 0
+                        else discord.ButtonStyle.secondary
+                    )
+                else:
+                    free = None
+                    style = (
+                        _ROLE_STYLES[role]
+                        if not full
+                        else discord.ButtonStyle.secondary
+                    )
+                action_row.add_item(
+                    _ActionButton(
+                        handler=(
+                            (lambda i, r=role: on_role(i, r))
+                            if on_role is not None
+                            else None
+                        ),
+                        label=_role_button_label(role, event["compo"], free, lang)[:80],
+                        emoji=app_emojis.role_emoji(role) or None,
+                        style=style,
+                        custom_id=f"aion2:{role}",
+                    )
+                )
+            action_row.add_item(
                 _ActionButton(
                     handler=on_leave,
                     label=i18n.t("signup.btn_leave", lang),
@@ -336,7 +303,7 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
                     custom_id="aion2:leave",
                 )
             )
-            footer_row.add_item(
+            action_row.add_item(
                 _ActionButton(
                     handler=on_staff,
                     emoji="⚙️",
@@ -344,21 +311,12 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
                     custom_id="aion2:staff",
                 )
             )
-            box.add_item(footer_row)
+            box.add_item(action_row)
 
-        # ----- Footer (creator & status only — no thumbtack clutter) -----
+        # ----- Footer: only how the event ended, if it did; no creator line -----
         if completed:
-            suffix = " • " + i18n.t("event.completed_suffix", lang)
+            box.add_item(ui.TextDisplay(f"-# {i18n.t('event.completed_suffix', lang)}"))
         elif full and not cancelled:
-            suffix = " • " + i18n.t("event.full", lang)
-        else:
-            suffix = ""
-        created_by = i18n.t(
-            "event.footer_created_by",
-            lang,
-            name=event["creator_name"],
-            suffix=suffix,
-        )
-        box.add_item(ui.TextDisplay(f"-# {created_by}"))
+            box.add_item(ui.TextDisplay(f"-# {i18n.t('event.full', lang)}"))
 
         self.add_item(box)

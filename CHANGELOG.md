@@ -6,6 +6,29 @@ All notable changes to Kisk are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Sign-ups are columns again.** Event posts show Tank, Support/Heal and
+  DPS side by side, each headed by the colour of its button (🟦 🟩 🟥). The
+  buttons sit together in one row underneath, in the same order: the three
+  roles with live counts ("Support · 2 open", grey once full), Leave, and ⚙️
+  for the staff tools (Complete, Cancel, Edit, Manage queue). Waiting players
+  appear under the role they picked, marked ⏳ with their place in line. The
+  header is the time in bold plus the officer's note led by **Note:**; the
+  pink banner sits under the columns, and the "Created by" line is gone. A
+  large open party (up to 25) flows into three columns instead of being cut
+  off, and a long roster is tightened before anyone is hidden.
+- **The server's own Aion 2 class icons.** A server emoji named exactly after
+  the class (`:Gladiator:`, `:Templar:`, …) is used on event posts, the
+  character picker and the class buttons. The drawn `kk_*` icons are no
+  longer used.
+- **`/redeploy` moves older card-style posts onto the column layout.**
+  Discord does not let a card be edited into the column post, so each open
+  event still shown as a card is posted again, silently, with its sign-ups,
+  waitlist order and check-in answers carried over, and the card is deleted.
+  Its discussion thread is kept and gets a link to the new post. Events that
+  have already started are left alone.
+
 ### Added
 
 - **Change a member's role from Manage queue.** Pick a member, press

@@ -919,9 +919,15 @@ gets buried under its own results. Members who dislike typing commands just
 click **Create an event** or **Report an absence** and fill in the pop-up form;
 the event appears in the events channel and they get a link to it.
 
-Role, event-type and **Aion 2 class** emojis can be replaced with your own —
-upload them as custom emojis in the developer portal (**Emojis** tab), then set
-`EMOJI_TANK`, `EMOJI_DUNGEON`, `EMOJI_GLADIATOR`, … in `.env`. A ready-made role
+**Aion 2 class icons** come from the server itself: a server emoji named
+exactly after the class (`:Gladiator:`, `:Templar:`, `:Assassin:`, `:Ranger:`,
+`:Sorcerer:`, `:Spiritmaster:`, `:Cleric:`, `:Chanter:`) is used on event posts,
+the character picker and the class buttons, with nothing to configure. A class
+with no such emoji uses its `EMOJI_<CLASS>` value, or the built-in icon.
+
+Role and event-type emojis can be replaced with your own — upload them as
+custom emojis in the developer portal (**Emojis** tab), then set
+`EMOJI_TANK`, `EMOJI_DUNGEON`, … in `.env`. A ready-made role
 and event-type icon pack ships in [`assets/emoji/`](assets/emoji/README.md).
 Custom emojis show up in embeds, buttons and messages. Two surfaces are plain
 text to Discord and always fall back to the Unicode icons: slash-command

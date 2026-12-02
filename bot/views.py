@@ -41,6 +41,7 @@ from .views_common import (
     character_option,
     deliver_event_post,
     fetch_other_open_runs,
+    is_layout_card,
     refresh_event_message,
 )
 from .views_edit import EventEditModal
@@ -164,11 +165,13 @@ class StaffDrawerView(ViewErrorMixin, discord.ui.View):
 class CharacterSelect(discord.ui.Select):
     """Which character the member is bringing to this event."""
 
-    def __init__(self, characters: list, current_id: int | None, lang: str = "en"):
+    def __init__(
+        self, characters: list, current_id: int | None, lang: str = "en", *, guild=None
+    ):
         super().__init__(
             placeholder=i18n.t("signup.pick_placeholder", lang),
             options=[
-                character_option(row, default=row["id"] == current_id)
+                character_option(row, default=row["id"] == current_id, guild=guild)
                 for row in characters
             ],
         )
@@ -193,6 +196,8 @@ class CharacterPicker(ViewErrorMixin, discord.ui.View):
         current_id: int | None,
         switching: bool,
         lang: str = "en",
+        *,
+        guild=None,
     ):
         super().__init__(timeout=180)
         self.signups = signups
@@ -201,7 +206,7 @@ class CharacterPicker(ViewErrorMixin, discord.ui.View):
         # A member already in the party is only swapping characters; anyone
         # else is joining (or changing role), which re-queues them.
         self.switching = switching
-        self.add_item(CharacterSelect(characters, current_id, lang))
+        self.add_item(CharacterSelect(characters, current_id, lang, guild=guild))
 
     async def chosen(self, interaction: discord.Interaction, character_id: int):
         db = interaction.client.db
@@ -241,6 +246,15 @@ class CharacterPicker(ViewErrorMixin, discord.ui.View):
             await self.signups.announce_promoted(interaction, self.event, party_before)
 
 
+def _post_kind(interaction: discord.Interaction, message_id: int) -> bool | None:
+    """Whether the event post being edited is an older card, when the click
+    came from that very post; None (find out another way) otherwise."""
+    message = getattr(interaction, "message", None)
+    if message is None or getattr(message, "id", None) != message_id:
+        return None
+    return is_layout_card(message)
+
+
 class SignupView(ViewErrorMixin, discord.ui.View):
     # One lock per event message, shared across every SignupView instance (a
     # message may be created by one instance and, after a restart, served by
@@ -260,8 +274,24 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         "aion2:queue": "signup.btn_manage",
     }
 
-    def __init__(self, lang: str = "en", compo: str | None = None):
+    # Staff tools that live behind the ⚙️ drawer. They stay on the class so
+    # the instance registered at startup still answers them on older posts
+    # that show them, but a freshly drawn post leaves them out: members see
+    # one row (the three roles, Leave and ⚙️) and nothing else.
+    _DRAWER_ONLY = ("aion2:done", "aion2:cancel", "aion2:edit", "aion2:queue")
+
+    def __init__(
+        self,
+        lang: str = "en",
+        compo: str | None = None,
+        *,
+        all_handlers: bool = False,
+    ):
         super().__init__(timeout=None)
+        if not all_handlers:
+            for child in list(self.children):
+                if getattr(child, "custom_id", None) in self._DRAWER_ONLY:
+                    self.remove_item(child)
         for child in self.children:
             custom_id = getattr(child, "custom_id", None)
             key = self._LABELS.get(custom_id)
@@ -500,6 +530,8 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                 classes,
                 lang,
                 fallback_view=None,
+                guild=interaction.guild,
+                layout_card=_post_kind(interaction, event["message_id"]),
             )
             await interaction.followup.send(
                 notice,
@@ -623,6 +655,7 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                     current_id=existing["character_id"],
                     switching=True,
                     lang=lang,
+                    guild=interaction.guild,
                 )
                 intro = i18n.t(
                     "signup.pick_switch",
@@ -669,6 +702,7 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                     current_id=chosen["id"],
                     switching=True,
                     lang=lang,
+                    guild=interaction.guild,
                 )
                 reply = f"{message}\n{i18n.t('signup.pick_switch_hint', lang)}"
                 await interaction.response.send_message(
@@ -679,7 +713,7 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                 reply = f"{message}\n{i18n.t('signup.quick_class_prompt', lang)}"
                 await interaction.response.send_message(
                     reply,
-                    view=QuickClassView(event, role, lang),
+                    view=QuickClassView(event, role, lang, guild=interaction.guild),
                     ephemeral=True,
                 )
                 await refresh_event_message(interaction.client, event)
@@ -841,6 +875,8 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             lang,
             other_runs=other_runs,
             fallback_view=fallback,
+            guild=interaction.guild,
+            layout_card=_post_kind(interaction, event["message_id"]),
         )
         return signups
 
@@ -1449,6 +1485,8 @@ class RetiredButtonsView(ViewErrorMixin, discord.ui.View):
                 lang,
                 other_runs=other_runs,
                 fallback_view=SignupView(lang, event["compo"]),
+                guild=interaction.guild,
+                layout_card=_post_kind(interaction, event["message_id"]),
             )
         else:
             await interaction.response.edit_message(view=SignupView(lang, None))
