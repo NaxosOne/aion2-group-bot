@@ -1,8 +1,9 @@
 """Past events are removed from the channel after a grace period.
 
-Covers the query that selects them (scheduled events by start time; unscheduled
-or closed ones by the message's own age, read from its snowflake) and the delete
-that also clears the event's sign-ups and RSVP responses. Run: pytest
+Covers the query that selects them (scheduled events by start time; already
+closed ones by the message's own age, read from its snowflake; open unscheduled
+events stay alive as standing rosters) and the delete that also clears the
+event's sign-ups and RSVP responses. Run: pytest
 """
 
 import asyncio
@@ -46,11 +47,19 @@ def test_events_to_clean_selects_only_the_past_ones(tmp_path):
         await db.connect()
         await _event(db, 1, starts_at=CUTOFF - 100)  # scheduled, long past
         await _event(db, 2, starts_at=NOW + 3600)  # scheduled, still upcoming
-        await _event(db, _snowflake_at(OLD_MS), starts_at=None)  # unscheduled, old
-        await _event(db, _snowflake_at(FRESH_MS), starts_at=None)  # unscheduled, fresh
+        # standing / unscheduled open events never auto-delete, even when old
+        await _event(db, _snowflake_at(OLD_MS), starts_at=None)
+        await _event(db, _snowflake_at(FRESH_MS), starts_at=None)
         # cancelled before a future start, but posted long ago
         await _event(
             db, _snowflake_at(OLD_MS) + 1, starts_at=NOW + 7200, status="cancelled"
+        )
+        # closed unscheduled events ARE cleaned once past the grace window
+        await _event(db, _snowflake_at(OLD_MS) + 2, starts_at=None, status="cancelled")
+        await _event(db, _snowflake_at(OLD_MS) + 3, starts_at=None, status="done")
+        # fresh closed unscheduled event waits out the grace period
+        await _event(
+            db, _snowflake_at(FRESH_MS) + 1, starts_at=None, status="cancelled"
         )
         ids = {e["message_id"] for e in await db.events_to_clean(NOW, GRACE)}
         await db.close()
@@ -59,9 +68,12 @@ def test_events_to_clean_selects_only_the_past_ones(tmp_path):
     ids = asyncio.run(go())
     assert 1 in ids
     assert 2 not in ids
-    assert _snowflake_at(OLD_MS) in ids
+    assert _snowflake_at(OLD_MS) not in ids
     assert _snowflake_at(FRESH_MS) not in ids
     assert _snowflake_at(OLD_MS) + 1 in ids
+    assert _snowflake_at(OLD_MS) + 2 in ids
+    assert _snowflake_at(OLD_MS) + 3 in ids
+    assert _snowflake_at(FRESH_MS) + 1 not in ids
 
 
 def test_delete_event_also_clears_signups_and_rsvps(tmp_path):

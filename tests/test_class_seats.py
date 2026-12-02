@@ -28,7 +28,7 @@ def test_every_class_in_the_game_has_its_seats():
 
 
 def test_which_class_takes_which_seat():
-    assert classes_for_role("tank") == ["Templar"]
+    assert classes_for_role("tank") == ["Templar", "Gladiator"]
     assert classes_for_role("heal") == ["Cleric", "Chanter"]
     assert classes_for_role("dps") == [
         "Gladiator",
@@ -39,9 +39,11 @@ def test_which_class_takes_which_seat():
     ]
 
 
-def test_a_gladiator_is_dps_and_not_a_tank():
-    assert roles_for_class("Gladiator") == ("dps",)
-    assert not class_fits_role("Gladiator", "tank")
+def test_a_gladiator_can_tank_or_dps():
+    assert roles_for_class("Gladiator") == ("tank", "dps")
+    assert class_fits_role("Gladiator", "tank")
+    assert class_fits_role("Gladiator", "dps")
+    assert not class_fits_role("Gladiator", "heal")
 
 
 def test_a_chanter_is_support():
@@ -92,19 +94,42 @@ def test_a_sorcerer_cannot_take_the_tank_seat(tmp_path, monkeypatch):
     )
     assert signup is None
     assert replies == [
-        "🚫 Tank seats on this event are for: Templar. "
+        "🚫 Tank seats on this event are for: Templar, Gladiator. "
         "**Nyx** is a Sorcerer, so sign up as DPS instead."
     ]
 
 
-def test_a_gladiator_cannot_take_the_tank_seat(tmp_path, monkeypatch):
+def test_a_gladiator_can_take_the_tank_seat(tmp_path, monkeypatch):
     signup, replies, _menu = _run(
         tmp_path,
         monkeypatch,
         lambda w: _press(w, "tank", characters=[("Brak", "Gladiator")]),
     )
+    assert signup["role"] == "tank"
+    assert "you're in as" in replies[0]
+
+
+def test_a_gladiator_can_take_the_dps_seat(tmp_path, monkeypatch):
+    signup, replies, _menu = _run(
+        tmp_path,
+        monkeypatch,
+        lambda w: _press(w, "dps", characters=[("Brak", "Gladiator")]),
+    )
+    assert signup["role"] == "dps"
+    assert "you're in as" in replies[0]
+
+
+def test_a_gladiator_cannot_take_the_heal_seat(tmp_path, monkeypatch):
+    signup, replies, _menu = _run(
+        tmp_path,
+        monkeypatch,
+        lambda w: _press(w, "heal", characters=[("Brak", "Gladiator")]),
+    )
     assert signup is None
-    assert "Tank seats on this event are for: Templar." in replies[0]
+    assert replies == [
+        "🚫 Heal seats on this event are for: Cleric, Chanter. "
+        "**Brak** is a Gladiator, so sign up as Tank / DPS instead."
+    ]
 
 
 def test_a_templar_takes_the_tank_seat(tmp_path, monkeypatch):
@@ -298,7 +323,7 @@ def test_the_check_can_be_switched_back_on_for_raids(tmp_path, monkeypatch):
 
     signup, replies, _menu = _run(tmp_path, monkeypatch, scenario)
     assert signup is None
-    assert "Tank seats on this event are for: Templar." in replies[0]
+    assert "Tank seats on this event are for: Templar, Gladiator." in replies[0]
 
 
 def test_the_check_can_be_switched_off_for_any_type(tmp_path, monkeypatch):

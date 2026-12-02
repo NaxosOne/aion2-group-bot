@@ -54,9 +54,13 @@ def pick_default_character(characters: list, role: str):
     """Smartest default character for a multi-character member clicking `role`.
 
     `characters` is already ordered main-first (`db.get_profiles`). Prefers a
-    character whose class naturally fits `role`, then one whose saved role is
-    `role`, then the member's main (first entry).
+    character whose class AND saved role match `role`, then one whose class
+    naturally fits `role`, then one whose saved role is `role`, then the
+    member's main (first entry).
     """
+    for row in characters:
+        if class_fits_role(row["char_class"], role) and row["role"] == role:
+            return row
     for row in characters:
         if class_fits_role(row["char_class"], role):
             return row

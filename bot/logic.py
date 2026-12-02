@@ -17,7 +17,7 @@ STANDARD_SIZE = sum(STANDARD_RATIO.values())  # 5
 # to config.CLASS_EMOJI stays enough to make it usable.
 CLASS_ROLES = {
     "Templar": ("tank",),
-    "Gladiator": ("dps",),
+    "Gladiator": ("tank", "dps"),
     "Assassin": ("dps",),
     "Ranger": ("dps",),
     "Sorcerer": ("dps",),

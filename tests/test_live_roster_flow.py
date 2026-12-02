@@ -240,6 +240,31 @@ def test_smart_default_prefers_matching_class_then_role_then_main():
     assert pick_default_character(chars, "heal")["id"] == 1
 
 
+def test_smart_default_uses_saved_role_to_tiebreak_multi_role_classes():
+    chars = [
+        {
+            "id": 1,
+            "char_name": "Brak",
+            "char_class": "Gladiator",
+            "role": "dps",
+            "is_main": 1,
+        },
+        {
+            "id": 2,
+            "char_name": "Aegis",
+            "char_class": "Templar",
+            "role": "tank",
+            "is_main": 0,
+        },
+    ]
+    # Both fit tank, so the character saved as tank wins for tank, while
+    # the Gladiator main wins for DPS.
+    assert pick_default_character(chars, "tank")["id"] == 2
+    assert pick_default_character(chars, "dps")["id"] == 1
+    # With no dedicated tank alt, the DPS Gladiator still defaults for tank.
+    assert pick_default_character([chars[0]], "tank")["id"] == 1
+
+
 # ----- 4. Just-in-time 1-tap class picker & IGN modal -----
 
 

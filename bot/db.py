@@ -378,15 +378,16 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
     async def events_to_clean(self, now_ts: int, grace_s: int):
         """Events whose channel message should be removed: over by grace_s.
 
-        A scheduled event is judged by starts_at; an unscheduled or already
-        closed one by its own age, read from the message's snowflake, so nothing
-        lingers in the channel forever.
+        A scheduled event is judged by starts_at; an already closed event is
+        judged by its own age, read from the message's snowflake. Open events
+        without a start time stay alive indefinitely as standing rosters until
+        an officer completes or cancels them.
         """
         cutoff = now_ts - grace_s
         async with self.conn.execute(
             """SELECT * FROM events
                WHERE (starts_at IS NOT NULL AND starts_at < ?)
-                  OR ((starts_at IS NULL OR status != 'open')
+                  OR (status != 'open'
                       AND ((message_id >> 22) + 1420070400000) / 1000 < ?)""",
             (cutoff, cutoff),
         ) as cur:
