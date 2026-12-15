@@ -27,13 +27,14 @@ ANY_CLASS_DEFAULTS = frozenset({"Raid"})
 
 EVENT_TYPES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS event_types (
-    guild_id   INTEGER NOT NULL,
-    name       TEXT    NOT NULL COLLATE NOCASE,
-    position   INTEGER NOT NULL,                  -- display order in menus
-    role_id    INTEGER,                           -- role pinged on creation
-    emoji      TEXT,
-    staff_only INTEGER NOT NULL DEFAULT 0,        -- moderators only
-    class_check INTEGER NOT NULL DEFAULT 1,       -- 0 = any class, any seat
+    guild_id      INTEGER NOT NULL,
+    name          TEXT    NOT NULL COLLATE NOCASE,
+    position      INTEGER NOT NULL,               -- display order in menus
+    role_id       INTEGER,                        -- role pinged on creation
+    emoji         TEXT,
+    staff_only    INTEGER NOT NULL DEFAULT 0,     -- moderators only
+    class_check   INTEGER NOT NULL DEFAULT 1,     -- 0 = any class, any seat
+    single_signup INTEGER NOT NULL DEFAULT 0,     -- 1 = one open sign-up at a time
     PRIMARY KEY (guild_id, name)
 );
 """
@@ -69,6 +70,19 @@ class EventTypesMixin:
         row = await self.get_event_type(guild_id, activity)
         return row is None or bool(row["class_check"])
 
+    async def event_is_single_signup(self, guild_id: int, activity: str) -> bool:
+        """Whether a member may hold only one open sign-up of this type at a time.
+
+        False by default so guilds opt in per event type via `/eventtypes add`.
+        """
+        row = await self.get_event_type(guild_id, activity)
+        if row is None:
+            return False
+        try:
+            return bool(row["single_signup"])
+        except (KeyError, IndexError):
+            return False
+
     async def get_event_types(self, guild_id: int):
         """The guild's event types in display order, seeded on first use."""
         query = "SELECT * FROM event_types WHERE guild_id = ? ORDER BY position"
@@ -99,6 +113,7 @@ class EventTypesMixin:
         emoji: str | None = None,
         staff_only: bool | None = None,
         class_check: bool | None = None,
+        single_signup: bool | None = None,
     ) -> str:
         """Adds a type at the end of the list, or edits an existing one.
 
@@ -114,8 +129,8 @@ class EventTypesMixin:
             await self.conn.execute(
                 """INSERT INTO event_types
                    (guild_id, name, position, role_id, emoji, staff_only,
-                    class_check)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    class_check, single_signup)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     guild_id,
                     name,
@@ -124,6 +139,7 @@ class EventTypesMixin:
                     emoji,
                     int(bool(staff_only)),
                     1 if class_check is None else int(class_check),
+                    int(bool(single_signup)),
                 ),
             )
             await self.conn.commit()
@@ -132,13 +148,17 @@ class EventTypesMixin:
         new_role = None if clear_role else (role_id or existing["role_id"])
         await self.conn.execute(
             """UPDATE event_types
-               SET role_id = ?, emoji = ?, staff_only = ?, class_check = ?
+               SET role_id = ?, emoji = ?, staff_only = ?, class_check = ?,
+                   single_signup = ?
                WHERE guild_id = ? AND name = ?""",
             (
                 new_role,
                 emoji or existing["emoji"],
                 existing["staff_only"] if staff_only is None else int(staff_only),
                 existing["class_check"] if class_check is None else int(class_check),
+                existing["single_signup"]
+                if single_signup is None
+                else int(single_signup),
                 guild_id,
                 name,
             ),

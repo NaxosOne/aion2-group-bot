@@ -38,11 +38,18 @@ from .utils.rsvp import YES
 from .utils.text import truncate_field
 from .views_common import (
     EVENT_LOCKS,
+    archive_event_thread,
     character_option,
     deliver_event_post,
-    fetch_other_open_runs,
     is_layout_card,
     refresh_event_message,
+)
+from .views_conflicts import (
+    ClearOtherSignupsView,
+    LeaveOtherRunsButton,
+    LeaveOtherRunsView,
+    SwitchRunView,
+    format_event_links,
 )
 from .views_edit import EventEditModal
 from .views_quick_profile import QuickClassView
@@ -441,6 +448,17 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             )
             return
 
+        # Snapshot seated party & any overlapping same-type open sign-ups
+        # before deleting this event's rows so officers can clear them in 1 tap.
+        signups = await db.get_signups(event["message_id"])
+        party, _ = assign(event["compo"], event["size"], signups)
+        overlaps = await db.get_other_open_signups_for_users(
+            event["guild_id"],
+            [s["user_id"] for s in party],
+            activity=event["activity"],
+            exclude_message_id=event["message_id"],
+        )
+
         # Completing removes the listing outright: no "completed" post in the
         # channel, just a private confirmation to whoever pressed Done.
         await db.set_status(event["message_id"], "done")
@@ -448,8 +466,33 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         # this event's lock again: drop it rather than leak one lock per event.
         self._locks.pop(event["message_id"], None)
         done_msg = i18n.t("signup.completed", lang, title=event["title"])
+        clear_view = None
+        if overlaps:
+            event_to_users: dict[int, list[int]] = {}
+            other_events = []
+            seen_events: set[int] = set()
+            unique_users: set[int] = set()
+            for row in overlaps:
+                mid = row["message_id"]
+                event_to_users.setdefault(mid, []).append(row["user_id"])
+                unique_users.add(row["user_id"])
+                if mid not in seen_events:
+                    seen_events.add(mid)
+                    other_events.append(row)
+            done_msg += "\n" + i18n.t(
+                "signup.complete_overlap_note",
+                lang,
+                count=len(unique_users),
+                activity=event["activity"],
+                runs=format_event_links(other_events),
+            )
+            clear_view = ClearOtherSignupsView(event_to_users, event["activity"], lang)
         if from_drawer:
-            await interaction.response.edit_message(content=done_msg, view=None)
+            await interaction.response.edit_message(content=done_msg, view=clear_view)
+        elif clear_view is not None:
+            await interaction.response.send_message(
+                done_msg, view=clear_view, ephemeral=True
+            )
         else:
             await interaction.response.send_message(done_msg, ephemeral=True)
         await self._delete_event_voice(interaction, event)
@@ -538,6 +581,9 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
         await self._delete_event_voice(interaction, event)
+        await archive_event_thread(
+            interaction.client, event["guild_id"], event["message_id"]
+        )
 
     async def _delete_event_voice(self, interaction, event):
         """Removes the event's temporary voice channel, if it has one."""
@@ -682,6 +728,54 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         # the player's thumb (no off-screen ephemeral dropdown trap).
         chosen = pick_default_character(characters, role) if characters else None
         switching = existing is not None
+        other_open = (
+            []
+            if switching
+            else await db.get_user_other_open_events(
+                event["guild_id"],
+                interaction.user.id,
+                activity=event["activity"],
+                exclude_message_id=event["message_id"],
+            )
+        )
+        if other_open and await db.event_is_single_signup(
+            event["guild_id"], event["activity"]
+        ):
+            switch_view = SwitchRunView(
+                self,
+                event,
+                role,
+                chosen,
+                characters,
+                other_open,
+                lang,
+                guild=interaction.guild,
+            )
+            await interaction.response.send_message(
+                i18n.t(
+                    "signup.single_signup_blocked",
+                    lang,
+                    activity=event["activity"],
+                    runs=format_event_links(other_open),
+                ),
+                view=switch_view,
+                ephemeral=True,
+            )
+            return
+
+        other_ids = [ev["message_id"] for ev in other_open]
+        overlap_note = (
+            "\n"
+            + i18n.t(
+                "signup.overlap_heads_up",
+                lang,
+                activity=event["activity"],
+                runs=format_event_links(other_open),
+            )
+            if other_open
+            else ""
+        )
+
         async with self._locks[event["message_id"]]:
             message, party_before = await self.perform_join(
                 interaction, event, role, chosen, lang
@@ -704,16 +798,31 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                     lang=lang,
                     guild=interaction.guild,
                 )
-                reply = f"{message}\n{i18n.t('signup.pick_switch_hint', lang)}"
+                if other_ids:
+                    picker.add_item(
+                        LeaveOtherRunsButton(other_ids, event["activity"], lang, row=1)
+                    )
+                reply = (
+                    f"{message}{overlap_note}"
+                    f"\n{i18n.t('signup.pick_switch_hint', lang)}"
+                )
                 await interaction.response.send_message(
                     reply, view=picker, ephemeral=True
                 )
                 await refresh_event_message(interaction.client, event)
             elif not characters:
-                reply = f"{message}\n{i18n.t('signup.quick_class_prompt', lang)}"
+                quick = QuickClassView(event, role, lang, guild=interaction.guild)
+                if other_ids:
+                    quick.add_item(
+                        LeaveOtherRunsButton(other_ids, event["activity"], lang, row=2)
+                    )
+                reply = (
+                    f"{message}{overlap_note}"
+                    f"\n{i18n.t('signup.quick_class_prompt', lang)}"
+                )
                 await interaction.response.send_message(
                     reply,
-                    view=QuickClassView(event, role, lang, guild=interaction.guild),
+                    view=quick,
                     ephemeral=True,
                 )
                 await refresh_event_message(interaction.client, event)
@@ -721,6 +830,13 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                 # Switching role and still seated with 1 character: the live
                 # seat move on the card is the whole answer — no chat clutter.
                 await self._update_message(interaction, event)
+            elif other_ids:
+                await interaction.response.send_message(
+                    f"{message}{overlap_note}",
+                    view=LeaveOtherRunsView(other_ids, event["activity"], lang),
+                    ephemeral=True,
+                )
+                await refresh_event_message(interaction.client, event)
             else:
                 await interaction.response.send_message(message, ephemeral=True)
                 await refresh_event_message(interaction.client, event)
@@ -856,13 +972,6 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         classes = await db.get_main_classes(
             event["guild_id"], [s["user_id"] for s in signups]
         )
-        other_runs = (
-            await fetch_other_open_runs(
-                db, event["guild_id"], exclude_message_id=event["message_id"]
-            )
-            if event["status"] == "open"
-            else []
-        )
         # A fresh view rather than `self`: after a restart `self` is the
         # instance registered at startup, whose labels are the defaults, and
         # sending it would rename this event's buttons.
@@ -873,7 +982,6 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             signups,
             classes,
             lang,
-            other_runs=other_runs,
             fallback_view=fallback,
             guild=interaction.guild,
             layout_card=_post_kind(interaction, event["message_id"]),
@@ -1470,20 +1578,12 @@ class RetiredButtonsView(ViewErrorMixin, discord.ui.View):
             classes = await db.get_main_classes(
                 event["guild_id"], [s["user_id"] for s in signups]
             )
-            other_runs = (
-                await fetch_other_open_runs(
-                    db, event["guild_id"], exclude_message_id=event["message_id"]
-                )
-                if event["status"] == "open"
-                else []
-            )
             await deliver_event_post(
                 interaction.response.edit_message,
                 event,
                 signups,
                 classes,
                 lang,
-                other_runs=other_runs,
                 fallback_view=SignupView(lang, event["compo"]),
                 guild=interaction.guild,
                 layout_card=_post_kind(interaction, event["message_id"]),

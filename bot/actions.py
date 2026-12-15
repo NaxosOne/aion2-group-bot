@@ -274,10 +274,12 @@ async def publish_event(
             i18n.t("event.save_failed", lang), ephemeral=True
         )
         return
-    await interaction.followup.send(
-        i18n.t("event.created", lang, channel=channel.mention, link=message.jump_url),
-        ephemeral=True,
+    created = i18n.t(
+        "event.created", lang, channel=channel.mention, link=message.jump_url
     )
+    if starts_at is not None:
+        created += f"\n🕘 <t:{starts_at}:F> (<t:{starts_at}:R>)"
+    await interaction.followup.send(created, ephemeral=True)
 
 
 async def _open_event_thread(message: discord.Message, title: str, lang: str) -> None:

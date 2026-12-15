@@ -70,3 +70,37 @@ def test_deleting_message_of_a_finished_event_leaves_it(tmp_path):
         return after
 
     assert asyncio.run(go()) == "done"
+
+
+def test_deleting_event_message_archives_its_attached_thread(tmp_path):
+    class _Thread:
+        archived = False
+
+        def __init__(self):
+            self.edits = []
+
+        async def edit(self, **kwargs):
+            self.edits.append(kwargs)
+            self.archived = kwargs.get("archived", self.archived)
+
+    class _Guild:
+        def __init__(self, thread):
+            self._thread = thread
+
+        def get_thread(self, tid):
+            return self._thread if tid == 100 else None
+
+    thread = _Thread()
+
+    async def go():
+        db = Database(str(tmp_path / "d3.db"))
+        await db.connect()
+        cog = Groups.__new__(Groups)
+        cog.bot = _Bot(db)
+        cog.bot.get_guild = lambda gid: _Guild(thread) if gid == 1 else None
+        await _open_event(db, 100)
+        await cog.on_raw_message_delete(_Payload(100))
+        await db.close()
+
+    asyncio.run(go())
+    assert thread.edits == [{"archived": True}]

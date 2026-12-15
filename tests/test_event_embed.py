@@ -132,12 +132,13 @@ def test_multi_group_event_renders_one_field_per_group():
     # 2 per group: group 1 = m1,m2 ; group 3 empty.
     assert "(2/2)" in names[0]
     text = party_text(embed)
-    assert "<@1>" in text and "<@5>" in text
+    assert "**m1**" in text and "**m5**" in text
+    assert "<@" not in text
 
 
 def test_the_in_game_name_is_shown_when_it_differs():
     embed = build_event_embed(EVENT, [signup(10, "tank", "Kratos", "Templar")])
-    assert "<@10> · Kratos" in party_text(embed)
+    assert "**m10** · Kratos" in party_text(embed)
 
 
 def test_the_in_game_name_is_left_out_when_it_matches_the_discord_name():
@@ -148,20 +149,20 @@ def test_the_in_game_name_is_left_out_when_it_matches_the_discord_name():
 def test_a_class_without_a_server_icon_is_written_out():
     # Seia: the Aion 2 icons, or else the class in words; never a pictograph.
     embed = build_event_embed(EVENT, [signup(10, "tank", "Kratos", "Templar")])
-    line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
-    assert line == "<@10> · Kratos · *Templar*"
+    line = next(x for x in party_text(embed).split("\n") if "m10" in x)
+    assert line == "**m10** · Kratos · *Templar*"
     assert config.CLASS_EMOJI["Templar"] not in line
 
 
 def test_falls_back_to_the_main_class_when_no_character_was_picked():
     embed = build_event_embed(EVENT, [signup(10, "tank")], {10: "Templar"})
-    assert "<@10> · *Templar*" in party_text(embed)
+    assert "**m10** · *Templar*" in party_text(embed)
 
 
 def test_a_member_without_a_profile_is_listed_plainly():
     embed = build_event_embed(EVENT, [signup(10, "tank")])
-    line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
-    assert line == "<@10>"
+    line = next(x for x in party_text(embed).split("\n") if "m10" in x)
+    assert line == "**m10**"
 
 
 def test_rows_missing_the_column_do_not_break_the_embed():
@@ -174,17 +175,17 @@ def test_rows_missing_the_column_do_not_break_the_embed():
 def test_open_party_lines_lead_with_the_role_icon():
     event = {**EVENT, "compo": COMPO_OPEN}
     embed = build_event_embed(event, [signup(10, "dps", "Loki", "Assassin")])
-    line = next(x for x in party_text(embed).split("\n") if "<@10>" in x)
-    assert line == f"{ROLE_EMOJI['dps']} <@10> · Loki · *Assassin*"
+    line = next(x for x in party_text(embed).split("\n") if "m10" in x)
+    assert line == f"{ROLE_EMOJI['dps']} **m10** · Loki · *Assassin*"
 
 
 def test_waiting_players_sit_under_their_own_role_numbered_in_line():
     full = [signup(i, "tank", f"C{i}", "Templar") for i in range(1, 4)]
     embed = build_event_embed(EVENT, full)
     assert embed.fields[0].value == (
-        "<@1> · C1 · *Templar*\n"
-        "⏳ 1. <@2> · C2 · *Templar*\n"
-        "⏳ 2. <@3> · C3 · *Templar*"
+        "**m1** · C1 · *Templar*\n"
+        "⏳ 1. **m2** · C2 · *Templar*\n"
+        "⏳ 2. **m3** · C3 · *Templar*"
     )
     # No separate waitlist section on an event with role columns.
     assert len(embed.fields) == 3
@@ -193,7 +194,7 @@ def test_waiting_players_sit_under_their_own_role_numbered_in_line():
 def test_an_open_party_still_lists_its_waitlist_on_one_line():
     event = {**EVENT, "compo": COMPO_OPEN, "size": 1}
     embed = build_event_embed(event, [signup(1, "dps"), signup(2, "tank")])
-    assert embed.fields[-1].value == "⏳ **Waitlist (1)** · 1. <@2>"
+    assert embed.fields[-1].value == "⏳ **Waitlist (1)** · 1. **m2**"
 
 
 def test_the_post_has_no_author_line_above_the_title():
@@ -251,3 +252,20 @@ def test_rsvp_embed_has_no_waitlist_field_or_deadline_without_them():
     embed = build_rsvp_embed(event, [{"user_id": 1}], [], [])
     assert "<t:" not in embed.description.split("\n", 1)[1]
     assert len(embed.fields) == 3
+
+
+def test_roster_uses_live_guild_nickname_and_escapes_markdown():
+    from types import SimpleNamespace
+
+    guild = SimpleNamespace(
+        emojis=[],
+        get_member=lambda uid: (
+            SimpleNamespace(display_name="_Boggz*_") if uid == 10 else None
+        ),
+    )
+    embed = build_event_embed(
+        EVENT, [signup(10, "dps", "Boggz", "Assassin")], guild=guild
+    )
+    text = party_text(embed)
+    assert r"**\_Boggz\*\_** · Boggz" in text
+    assert "<@10>" not in text
