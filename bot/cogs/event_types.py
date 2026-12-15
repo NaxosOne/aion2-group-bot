@@ -24,6 +24,8 @@ def describe_event_type(row, lang: str) -> str:
         parts.append(i18n.t("eventtypes.staff_only_label", lang))
     if not _checks_class(row):
         parts.append(i18n.t("eventtypes.any_class_label", lang))
+    if _is_single_signup(row):
+        parts.append(i18n.t("eventtypes.single_signup_label", lang))
     return " · ".join(parts)
 
 
@@ -33,6 +35,14 @@ def _checks_class(row) -> bool:
         return bool(row["class_check"])
     except (KeyError, IndexError):
         return True
+
+
+def _is_single_signup(row) -> bool:
+    """Whether the type limits each member to one open sign-up at a time."""
+    try:
+        return bool(row["single_signup"])
+    except (KeyError, IndexError):
+        return False
 
 
 async def _type_name_autocomplete(interaction: discord.Interaction, current: str):
@@ -86,6 +96,7 @@ class EventTypes(commands.GroupCog, name="eventtypes"):
         ping="Role to ping when a group of this type is created",
         staff_only="Only moderators can create this type",
         class_check="Check the class fits the seat (False = any class, any role)",
+        single_signup="Limit members to one open sign-up of this type at a time",
         emoji="Emoji shown next to it (a normal emoji or a server emoji)",
         remove_ping="Stop pinging a role for this type",
     )
@@ -99,6 +110,7 @@ class EventTypes(commands.GroupCog, name="eventtypes"):
         emoji: str | None = None,
         remove_ping: bool = False,
         class_check: bool | None = None,
+        single_signup: bool | None = None,
     ):
         lang = await i18n.resolve_lang(self.bot.db, interaction.guild)
         if await self._refuse_non_admin(interaction, lang):
@@ -124,6 +136,7 @@ class EventTypes(commands.GroupCog, name="eventtypes"):
             emoji=emoji,
             staff_only=staff_only,
             class_check=class_check,
+            single_signup=single_signup,
         )
         if result == "full":
             await interaction.response.send_message(

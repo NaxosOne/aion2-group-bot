@@ -16,6 +16,7 @@ from .event_layout import (
 )
 from .logic import ROLES, assign, role_slots
 from .utils import app_emojis
+from .utils.threads import event_thread_name
 
 log = logging.getLogger(__name__)
 
@@ -298,3 +299,51 @@ def character_option(row, *, default: bool = False, guild=None) -> discord.Selec
         emoji=app_emojis.class_emoji(row["char_class"], guild=guild) or None,
         default=default,
     )
+
+
+def _find_event_thread(client, guild_id: int, message_id: int):
+    """Cached public thread attached to an event message, or None.
+
+    A thread created from a message shares the message's snowflake ID.
+    """
+    get_guild = getattr(client, "get_guild", None)
+    guild = get_guild(guild_id) if callable(get_guild) else None
+    get_thread = getattr(guild, "get_thread", None) if guild is not None else None
+    thread = get_thread(message_id) if callable(get_thread) else None
+    if thread is None:
+        get_channel = getattr(client, "get_channel", None)
+        ch = get_channel(message_id) if callable(get_channel) else None
+        if isinstance(ch, discord.Thread):
+            thread = ch
+    return thread
+
+
+async def archive_event_thread(client, guild_id: int, message_id: int) -> None:
+    """Best-effort archive of an event's discussion thread when the event ends.
+
+    Archiving clears finished/deleted threads from the active channel sidebar
+    while preserving chat history for officers and members to look back on.
+    """
+    thread = _find_event_thread(client, guild_id, message_id)
+    if thread is None or getattr(thread, "archived", False):
+        return
+    try:
+        await thread.edit(archived=True)
+    except discord.HTTPException:
+        pass
+
+
+async def rename_event_thread(
+    client, guild_id: int, message_id: int, new_title: str
+) -> None:
+    """Best-effort sync of an event's discussion thread name after a title edit."""
+    thread = _find_event_thread(client, guild_id, message_id)
+    if thread is None or getattr(thread, "archived", False):
+        return
+    target = event_thread_name(new_title)
+    if not target or getattr(thread, "name", None) == target:
+        return
+    try:
+        await thread.edit(name=target)
+    except discord.HTTPException:
+        pass

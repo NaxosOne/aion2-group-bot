@@ -11,10 +11,10 @@ from .utils.mentions import join_mentions
 from .utils.time_parse import (
     ParseError,
     format_when_for_edit,
-    parse_when,
+    parse_when_for_edit,
     should_rearm_after_reschedule,
 )
-from .views_common import refresh_event_message
+from .views_common import refresh_event_message, rename_event_thread
 
 
 class EventEditModal(ModalErrorMixin, discord.ui.Modal):
@@ -22,14 +22,19 @@ class EventEditModal(ModalErrorMixin, discord.ui.Modal):
 
     Type, composition and size stay fixed (a Discord modal holds text inputs
     only). The schedule field is prefilled so submitting it unchanged keeps the
-    same time; clearing it drops the schedule. A change to the time re-arms the
-    reminder / RSVP prompt and pings the party.
+    same time (even for an already-started event); clearing it drops the
+    schedule; typing just a date ("tomorrow", "Sunday", "12/6") keeps the
+    existing time; typing just a time ("6pm") keeps the existing date. A change
+    to the time re-arms the reminder / RSVP prompt and pings the party.
     """
 
     def __init__(self, event, lang: str = "en"):
         super().__init__(title=i18n.t("signup.edit_modal_title", lang)[:45])
         self.event = event
         self.lang = lang
+        self._initial_when = format_when_for_edit(
+            event["starts_at"], config.TIMEZONE, lang=lang
+        )
 
         self.event_title = discord.ui.TextInput(
             label=i18n.t("signup.edit_field_title", lang),
@@ -41,9 +46,9 @@ class EventEditModal(ModalErrorMixin, discord.ui.Modal):
         self.when = discord.ui.TextInput(
             label=i18n.t("signup.edit_field_when", lang),
             placeholder=i18n.t("signup.edit_field_when_ph", lang),
-            default=format_when_for_edit(event["starts_at"], config.TIMEZONE),
+            default=self._initial_when,
             required=False,
-            max_length=30,
+            max_length=50,
         )
         self.add_item(self.when)
 
@@ -66,34 +71,49 @@ class EventEditModal(ModalErrorMixin, discord.ui.Modal):
             )
             return
 
-        starts_at = None
-        if self.when.value.strip():
+        when_text = self.when.value.strip()
+        if not when_text:
+            starts_at = None
+        elif when_text == self._initial_when:
+            # Left untouched: keep the exact stored timestamp so editing the
+            # title/description of an already-started run doesn't jump a year.
+            starts_at = event["starts_at"]
+        else:
             try:
                 starts_at = int(
-                    parse_when(
-                        self.when.value, config.TIMEZONE, lang=self.lang
+                    parse_when_for_edit(
+                        when_text,
+                        config.TIMEZONE,
+                        existing_starts_at=event["starts_at"],
+                        lang=self.lang,
                     ).timestamp()
                 )
             except ParseError as err:
                 await interaction.response.send_message(str(err), ephemeral=True)
                 return
 
+        new_title = self.event_title.value.strip()
         rearm = should_rearm_after_reschedule(
             event["starts_at"], starts_at, int(time.time())
         )
         await db.update_event_details(
             event["message_id"],
-            title=self.event_title.value.strip(),
+            title=new_title,
             starts_at=starts_at,
             description=self.description.value.strip() or None,
             rearm_notifications=rearm,
         )
 
         fresh = await db.get_event(event["message_id"])
-        await interaction.response.send_message(
-            i18n.t("signup.edited", self.lang), ephemeral=True
-        )
+        reply = i18n.t("signup.edited", self.lang)
+        if starts_at is not None:
+            reply += f"\n🕘 <t:{starts_at}:F> (<t:{starts_at}:R>)"
+        await interaction.response.send_message(reply, ephemeral=True)
         await refresh_event_message(interaction.client, fresh)
+        if new_title != event["title"]:
+            await rename_event_thread(
+                interaction.client, event["guild_id"], event["message_id"], new_title
+            )
         if starts_at != event["starts_at"]:
             await self._announce_reschedule(interaction, fresh, starts_at)
 

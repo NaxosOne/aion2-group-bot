@@ -276,6 +276,7 @@ EVENT_TYPE_KEYS = {
     "eventtypes.pings": {"role": "<@&1>"},
     "eventtypes.staff_only_label": {},
     "eventtypes.any_class_label": {},
+    "eventtypes.single_signup_label": {},
     "eventtypes.staff_only": {"name": "Raid"},
     "eventtypes.unknown": {"name": "PvP"},
 }

@@ -244,6 +244,7 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
             },
             "event_types": {
                 "class_check": "INTEGER NOT NULL DEFAULT 1",  # 0 = any class
+                "single_signup": "INTEGER NOT NULL DEFAULT 0",  # 1 = one open run
             },
         }
         for table, columns in added.items():

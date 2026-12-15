@@ -206,7 +206,7 @@ class EventDetailsModal(ModalErrorMixin, discord.ui.Modal):
             label=i18n.t("panel.field_when", lang),
             placeholder=i18n.t("panel.field_when_ph", lang),
             required=False,
-            max_length=30,
+            max_length=50,
         )
         self.add_item(self.when)
 

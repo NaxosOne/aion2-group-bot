@@ -21,7 +21,7 @@ from ..utils.text import truncate_field
 from ..utils.time_parse import ParseError, parse_when
 from ..utils.voice import voice_channel_name, voice_due, voice_is_stale
 from ..views import RSVPView
-from ..views_common import EVENT_LOCKS
+from ..views_common import EVENT_LOCKS, archive_event_thread
 
 # A temporary voice channel is cleaned up this long after the event's start
 # even if nobody pressed Done.
@@ -103,6 +103,7 @@ class Groups(commands.Cog):
         event = await self.bot.db.get_event(payload.message_id)
         if event is not None and event["status"] == "open":
             await self.bot.db.set_status(payload.message_id, "cancelled")
+            await archive_event_thread(self.bot, event["guild_id"], event["message_id"])
 
     # ----- /event -----
 
@@ -114,7 +115,10 @@ class Groups(commands.Cog):
         title="Name of the event (e.g. “Fire Temple HM”)",
         activity="Type of event",
         comp="Party of 5, party of 10 (raid/battleground), or open.",
-        when="E.g. “21:00”, “9pm”, “tomorrow 20:30”, “30/08 21:00”. Empty = right now.",
+        when=(
+            "E.g. “8pm”, “tomorrow 8pm”, “Fri 10pm”, “Dec 6 8pm PST”. "
+            "Empty = right now."
+        ),
         size="Number of slots in open mode (default: 5). Ignored for standard parties.",
         description="Extra info: required level, voice channel, etc.",
         ping="Optional: a role to notify (e.g. @Aion2). @everyone is moderators only.",
@@ -610,6 +614,7 @@ class Groups(commands.Cog):
                 await message.delete()
             except discord.HTTPException:
                 pass
+        await archive_event_thread(self.bot, ev["guild_id"], ev["message_id"])
         await self.bot.db.delete_event(ev["message_id"])
 
     # ----- Recurring events -----
@@ -665,9 +670,23 @@ class Groups(commands.Cog):
     # ----- Bot status: the next event -----
 
     DAYS_SHORT = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    MONTHS_SHORT = (
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    )
 
     def _short_when(self, ts: int) -> str:
-        """E.g. "today 21:00", "tomorrow 20:30", "Sat 30/08 21:00"."""
+        """E.g. "today 21:00", "tomorrow 20:30", "Sat Aug 30 21:00"."""
         dt = datetime.fromtimestamp(ts, config.TIMEZONE)
         today = datetime.now(config.TIMEZONE).date()
         hm = dt.strftime("%H:%M")
@@ -676,7 +695,8 @@ class Groups(commands.Cog):
             return f"today {hm}"
         if days_away == 1:
             return f"tomorrow {hm}"
-        return f"{self.DAYS_SHORT[dt.weekday()]} {dt.strftime('%d/%m')} {hm}"
+        month = self.MONTHS_SHORT[dt.month - 1]
+        return f"{self.DAYS_SHORT[dt.weekday()]} {month} {dt.day} {hm}"
 
     @tasks.loop(minutes=5)
     @resilient_tick

@@ -21,7 +21,7 @@ from discord import ui
 
 from . import i18n, theme
 from .branding import ROSTER_BANNER_URL
-from .embeds import _class_icon, activity_emoji, seat_label
+from .embeds import _class_icon, activity_emoji, roster_display_name, seat_label
 from .errors import ViewErrorMixin
 from .logic import ROLES, assign, role_slots, split_groups
 from .utils import app_emojis
@@ -58,26 +58,27 @@ def member_line(
     fallback_role_icon: bool = False,
     guild=None,
 ) -> str:
-    """One player: Aion 2 class icon (or the class in words), mention, IGN."""
+    """One player: Aion 2 class icon (or class in words), display name, IGN."""
     char_class = _row_get(signup, "char_class") or classes.get(signup["user_id"])
     # The server's own Aion 2 class icon; without one, the class in words.
     emblem = _class_icon(char_class, guild)
     if not emblem and fallback_role_icon:
         emblem = app_emojis.role_emoji(signup["role"])
 
+    raw_name, safe_name = roster_display_name(signup, guild)
+    shown = f"**{safe_name}**" if raw_name else safe_name
     emblem_str = str(emblem) if emblem else ""
     if emblem_str:
-        head = f"{prefix}{emblem_str} <@{signup['user_id']}>"
+        head = f"{prefix}{emblem_str} {shown}"
     elif prefix:
-        head = f"{prefix}<@{signup['user_id']}>"
+        head = f"{prefix}{shown}"
     else:
-        head = f"• <@{signup['user_id']}>"
+        head = f"• {shown}"
 
     parts = [head]
     char_name = _row_get(signup, "char_name")
-    display_name = _row_get(signup, "display_name") or ""
-    if char_name and char_name.casefold() != display_name.casefold():
-        parts.append(f"· {char_name}")
+    if char_name and char_name.casefold() != raw_name.casefold():
+        parts.append(f"· {discord.utils.escape_markdown(char_name)}")
     if char_class and not _class_icon(char_class, guild):
         parts.append(f"({char_class})")
     if role_suffix:

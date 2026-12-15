@@ -112,26 +112,51 @@ def _class_icon(char_class: str | None, guild) -> str:
     return configured if configured.startswith("<") else ""
 
 
-def _seat_line(signup, classes: dict, guild=None, compact: int = 0) -> str:
-    """One player: class icon, mention, then their in-game name if different.
+def roster_display_name(signup, guild=None) -> tuple[str, str]:
+    """The player's display name for roster lines: `(raw, markdown_safe)`.
 
-    `<:Templar:…> @Kael · Kratos`. A player whose class has no icon gets the
-    class in words instead (`@Kael · Kratos · *Templar*`), so the class can
+    Plain display names instead of raw `<@user_id>` mentions keep Discord's
+    mobile client from rendering uncached guild members as `@unknown-user` on
+    sign-up cards (which suppress pings). Prefers the live guild member
+    nickname when cached, then the stored signup display name, then character
+    name, falling back to `<@user_id>` only if no name is available.
+    """
+    raw = ""
+    if guild is not None:
+        get_member = getattr(guild, "get_member", None)
+        member = get_member(signup["user_id"]) if callable(get_member) else None
+        if member is not None:
+            raw = (getattr(member, "display_name", None) or "").strip()
+    if not raw:
+        raw = (_row_get(signup, "display_name") or "").strip()
+    if not raw:
+        raw = (_row_get(signup, "char_name") or "").strip()
+    if not raw:
+        return "", f"<@{signup['user_id']}>"
+    return raw, discord.utils.escape_markdown(raw)
+
+
+def _seat_line(signup, classes: dict, guild=None, compact: int = 0) -> str:
+    """One player: class icon, display name, then their in-game name if different.
+
+    `<:Templar:…> **Kael** · Kratos`. A player whose class has no icon gets the
+    class in words instead (`**Kael** · Kratos · *Templar*`), so the class can
     always be told at a glance. `compact` shortens the line for a roster too
     long for its field (see `_fit`): 1 drops the in-game name, 2 writes the
     class as a word instead of the icon (a word is far shorter than the
-    ~35-character icon code), 3 keeps only the mention, so even a very long
+    ~35-character icon code), 3 keeps only the plain name, so even a very long
     queue lists everyone rather than cutting people off.
     """
+    raw, safe = roster_display_name(signup, guild)
     if compact >= 3:
-        return f"<@{signup['user_id']}>"
+        return safe
+    shown = f"**{safe}**" if raw else safe
     char_class = _row_get(signup, "char_class") or classes.get(signup["user_id"])
     icon = _class_icon(char_class, guild) if compact < 2 else ""
-    line = f"{icon} <@{signup['user_id']}>" if icon else f"<@{signup['user_id']}>"
+    line = f"{icon} {shown}" if icon else shown
     name = _row_get(signup, "char_name")
-    shown = _row_get(signup, "display_name") or ""
-    if compact < 1 and name and name.casefold() != shown.casefold():
-        line += f" · {name}"
+    if compact < 1 and name and name.casefold() != raw.casefold():
+        line += f" · {discord.utils.escape_markdown(name)}"
     if char_class and not icon:
         line += f" · *{char_class}*"
     return line

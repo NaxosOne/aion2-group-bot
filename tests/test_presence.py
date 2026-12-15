@@ -21,3 +21,18 @@ def test_both_mappings_cover_the_same_activities():
     # Including the French labels events created by earlier versions carry.
     assert set(PRESENCE_ACTIVITY_EMOJI) == set(ACTIVITY_EMOJI)
     assert "Donjon" in PRESENCE_ACTIVITY_EMOJI
+
+
+def test_short_when_uses_unambiguous_month_name(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from bot.cogs.groups import Groups
+
+    tz = ZoneInfo("America/Los_Angeles")
+    monkeypatch.setattr(config, "TIMEZONE", tz)
+    cog = Groups.__new__(Groups)
+    ts = int(datetime(2027, 10, 1, 20, 0, tzinfo=tz).timestamp())
+    out = cog._short_when(ts)
+    assert "Oct 1 20:00" in out
+    assert "01/10" not in out

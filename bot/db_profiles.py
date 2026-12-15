@@ -109,6 +109,51 @@ class ProfilesMixin:
         await self.conn.commit()
         return cur.rowcount > 0
 
+    async def get_user_other_open_events(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        activity: str,
+        exclude_message_id: int,
+    ):
+        """Other open events of the same activity where `user_id` is signed up."""
+        async with self.conn.execute(
+            """SELECT e.* FROM events e
+               JOIN signups s ON s.message_id = e.message_id
+               WHERE e.guild_id = ? AND e.status = 'open'
+                 AND e.activity = ? AND e.message_id != ?
+                 AND s.user_id = ?
+               ORDER BY e.starts_at IS NULL, e.starts_at, e.message_id""",
+            (guild_id, activity, exclude_message_id, user_id),
+        ) as cur:
+            return await cur.fetchall()
+
+    async def get_other_open_signups_for_users(
+        self,
+        guild_id: int,
+        user_ids: list[int],
+        *,
+        activity: str,
+        exclude_message_id: int,
+    ):
+        """Sign-ups of `user_ids` on other open events of the same activity."""
+        if not user_ids:
+            return []
+        placeholders = ",".join("?" for _ in user_ids)
+        async with self.conn.execute(
+            f"""SELECT e.message_id, e.channel_id, e.guild_id, e.title,
+                       e.starts_at, s.user_id, s.display_name
+                FROM events e
+                JOIN signups s ON s.message_id = e.message_id
+                WHERE e.guild_id = ? AND e.status = 'open'
+                  AND e.activity = ? AND e.message_id != ?
+                  AND s.user_id IN ({placeholders})
+                ORDER BY e.starts_at IS NULL, e.starts_at, e.message_id, s.joined_at""",
+            (guild_id, activity, exclude_message_id, *user_ids),
+        ) as cur:
+            return await cur.fetchall()
+
     # ----- Profiles (the members' characters) -----
 
     async def add_character(

@@ -128,9 +128,11 @@ def test_layout_lists_each_role_and_groups_every_button_at_the_bottom():
     assert dps.style is discord.ButtonStyle.danger
 
     all_text = "\n".join(_texts(view))
-    assert "· Gwen" in all_text  # differing IGN shown
+    assert "**Kael**" in all_text
+    assert "**Gwendolyn** · Gwen" in all_text  # differing IGN shown
     assert "· Kael" not in all_text  # matching IGN omitted
-    assert "1. " in all_text and "<@3>" in all_text and "· Tank" in all_text
+    assert "1. " in all_text and "**Bob**" in all_text and "· Tank" in all_text
+    assert "<@" not in all_text  # display names avoid @unknown-user on mobile
     assert "📌" not in all_text
     assert "More open runs" not in all_text
     assert sum(len(t) for t in _texts(view)) < 4000

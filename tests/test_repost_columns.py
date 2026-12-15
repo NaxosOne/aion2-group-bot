@@ -196,7 +196,8 @@ def test_a_role_event_is_three_inline_columns_with_the_servers_class_icons():
     ]
     # The server's icon leads the line and says the class on its own.
     assert columns[0].value.startswith("<:Templar:")
-    assert "<@100000000000000001> · Kael" in columns[0].value
+    assert "**u1** · Kael" in columns[0].value
+    assert "<@" not in columns[0].value
     assert "*Templar*" not in columns[0].value
     assert "<:Cleric:" in columns[1].value
     assert "<:Gladiator:" in columns[2].value
@@ -228,7 +229,7 @@ def test_a_full_roster_with_server_icons_always_fits_and_hides_nobody(size):
         assert not re.search(r"<[^>\n]*$", field.value)
     columns = "\n".join(f.value for f in embed.fields[:3])
     if size <= 25:
-        seated = [x for x in columns.split("\n") if "<@" in x and "⏳" not in x]
+        seated = [x for x in columns.split("\n") if "u" in x and "⏳" not in x]
         assert len(seated) == sum(slots)  # every seated player is listed
         # ...and the three extra per role wait under their own column.
         assert columns.count("⏳") == 9
@@ -254,7 +255,7 @@ def test_a_small_open_party_is_still_one_list():
         _event(compo="open", size=10), _open_party(6), {}, "en", guild=_guild()
     )
     (party,) = embed.fields
-    assert party.inline is False and party.value.count("<@") == 6
+    assert party.inline is False and len(party.value.splitlines()) == 6
 
 
 @pytest.mark.parametrize("name", ["Charname", "Averyveryverylongcharactername"])
@@ -267,8 +268,8 @@ def test_a_full_open_25_shows_all_25_in_columns_instead_of_hiding_half(name):
     columns, waitlist = embed.fields[:-1], embed.fields[-1]
     assert len(columns) == 3 and all(f.inline for f in columns)
     assert columns[0].name.endswith("(25/25)")
-    assert sum(f.value.count("<@") for f in columns) == 25
-    assert waitlist.value.count("<@") == 3
+    assert sum(len(f.value.splitlines()) for f in columns) == 25
+    assert all(f"**u{i}**" in waitlist.value for i in (26, 27, 28))
     assert len(embed) <= 6000
     for field in embed.fields:
         assert len(field.value.encode("utf-16-le")) // 2 <= 1024
@@ -279,7 +280,7 @@ def test_a_long_queue_lists_everyone_rather_than_cutting_people_off():
     signups = [_signup(i, "dps", "Spiritmaster", f"Charname{i:02d}") for i in range(24)]
     embed = build_event_embed(_event(), signups, {}, "en", guild=_guild())
     dps = embed.fields[2].value
-    assert dps.count("<@") == 24  # 6 seated + 18 waiting
+    assert len(dps.splitlines()) == 24  # 6 seated + 18 waiting
     assert dps.count("⏳") == 18 and "⏳ 18. " in dps
     assert "👻" not in dps and "…" not in dps
     assert len(dps.encode("utf-16-le")) // 2 <= 1024
