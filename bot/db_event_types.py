@@ -6,6 +6,8 @@ the character's class against the seat. A server that has never edited its
 list starts from DEFAULT_EVENT_TYPES.
 """
 
+from __future__ import annotations
+
 # Discord caps both a select menu and an autocomplete list at 25 entries.
 MAX_EVENT_TYPES = 25
 
@@ -44,11 +46,11 @@ class EventTypesMixin:
     """Per-guild event types. Mixed into Database (uses self.conn)."""
 
     async def _seed_event_types(self, guild_id: int) -> None:
-        for position, (name, emoji, staff_only) in enumerate(DEFAULT_EVENT_TYPES):
-            await self.conn.execute(
-                """INSERT OR IGNORE INTO event_types
-                   (guild_id, name, position, emoji, staff_only, class_check)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+        self.conn.sync_executemany(
+            """INSERT OR IGNORE INTO event_types
+               (guild_id, name, position, emoji, staff_only, class_check)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [
                 (
                     guild_id,
                     name,
@@ -56,25 +58,22 @@ class EventTypesMixin:
                     emoji,
                     int(staff_only),
                     int(name not in ANY_CLASS_DEFAULTS),
-                ),
-            )
-        await self.conn.commit()
+                )
+                for position, (name, emoji, staff_only) in enumerate(
+                    DEFAULT_EVENT_TYPES
+                )
+            ],
+        )
+        self.conn.sync_commit()
+        self._event_types_cache.pop(guild_id, None)
 
     async def event_checks_class(self, guild_id: int, activity: str) -> bool:
-        """Whether sign-ups for an event of this type check the class.
-
-        True unless the type says otherwise. An event whose type has since
-        been removed, or that was named by hand ("Other"), is checked like
-        any other.
-        """
+        """Whether sign-ups for an event of this type check the class."""
         row = await self.get_event_type(guild_id, activity)
         return row is None or bool(row["class_check"])
 
     async def event_is_single_signup(self, guild_id: int, activity: str) -> bool:
-        """Whether a member may hold only one open sign-up of this type at a time.
-
-        False by default so guilds opt in per event type via `/eventtypes add`.
-        """
+        """Whether a member may hold only one open sign-up of this type at a time."""
         row = await self.get_event_type(guild_id, activity)
         if row is None:
             return False
@@ -85,23 +84,29 @@ class EventTypesMixin:
 
     async def get_event_types(self, guild_id: int):
         """The guild's event types in display order, seeded on first use."""
+        cached = self._event_types_cache.get(guild_id)
+        if cached is not None:
+            return list(cached)
         query = "SELECT * FROM event_types WHERE guild_id = ? ORDER BY position"
-        async with self.conn.execute(query, (guild_id,)) as cur:
-            rows = await cur.fetchall()
+        cur = self.conn.sync_execute(query, (guild_id,))
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
         if not rows:
             await self._seed_event_types(guild_id)
-            async with self.conn.execute(query, (guild_id,)) as cur:
-                rows = await cur.fetchall()
-        return rows
+            cur = self.conn.sync_execute(query, (guild_id,))
+            rows = [dict(r) for r in cur.fetchall()]
+            cur.close()
+        self._event_types_cache[guild_id] = rows
+        return list(rows)
 
     async def get_event_type(self, guild_id: int, name: str):
-        """One type by name (case-insensitive), or None."""
-        await self.get_event_types(guild_id)  # make sure the defaults exist
-        async with self.conn.execute(
-            "SELECT * FROM event_types WHERE guild_id = ? AND name = ?",
-            (guild_id, name),
-        ) as cur:
-            return await cur.fetchone()
+        """One type by name (case-insensitive), or None. Served from cache."""
+        types = await self.get_event_types(guild_id)
+        needle = name.casefold()
+        for row in types:
+            if row["name"].casefold() == needle:
+                return row
+        return None
 
     async def upsert_event_type(
         self,
@@ -115,18 +120,14 @@ class EventTypesMixin:
         class_check: bool | None = None,
         single_signup: bool | None = None,
     ) -> str:
-        """Adds a type at the end of the list, or edits an existing one.
-
-        On an edit, only the fields given change. Returns "added", "updated"
-        or "full" (the list already holds MAX_EVENT_TYPES).
-        """
+        """Adds a type at the end of the list, or edits an existing one."""
         existing = await self.get_event_type(guild_id, name)
         if existing is None:
             types = await self.get_event_types(guild_id)
             if len(types) >= MAX_EVENT_TYPES:
                 return "full"
             position = max((row["position"] for row in types), default=-1) + 1
-            await self.conn.execute(
+            self.conn.sync_execute(
                 """INSERT INTO event_types
                    (guild_id, name, position, role_id, emoji, staff_only,
                     class_check, single_signup)
@@ -142,11 +143,12 @@ class EventTypesMixin:
                     int(bool(single_signup)),
                 ),
             )
-            await self.conn.commit()
+            self.conn.sync_commit()
+            self._event_types_cache.pop(guild_id, None)
             return "added"
 
         new_role = None if clear_role else (role_id or existing["role_id"])
-        await self.conn.execute(
+        self.conn.sync_execute(
             """UPDATE event_types
                SET role_id = ?, emoji = ?, staff_only = ?, class_check = ?,
                    single_signup = ?
@@ -163,20 +165,21 @@ class EventTypesMixin:
                 name,
             ),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        self._event_types_cache.pop(guild_id, None)
         return "updated"
 
     async def remove_event_type(self, guild_id: int, name: str) -> str:
-        """Removes a type. Returns "removed", "missing" or "last" (the list
-        can't be emptied, or it would refill with the defaults)."""
+        """Removes a type. Returns "removed", "missing" or "last"."""
         types = await self.get_event_types(guild_id)
         if not any(row["name"].casefold() == name.casefold() for row in types):
             return "missing"
         if len(types) == 1:
             return "last"
-        await self.conn.execute(
+        self.conn.sync_execute(
             "DELETE FROM event_types WHERE guild_id = ? AND name = ?",
             (guild_id, name),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        self._event_types_cache.pop(guild_id, None)
         return "removed"

@@ -15,16 +15,24 @@ from .event_layout import (
     _role_button_label,
 )
 from .logic import ROLES, assign, role_slots
+from .redraw import EVENT_REDRAWER, PROMPT_REDRAWER
 from .utils import app_emojis
 from .utils.threads import event_thread_name
 
 log = logging.getLogger(__name__)
 
-# One lock per event message. Joining, leaving, switching roles, answering the
-# check-in and the timed seat hand-over each read the party, change the
-# database and compare the result across several awaits; taking this lock
-# around that keeps concurrent clicks from double-promoting anyone.
+# One lock per event message. Held strictly across the in-memory + SQLite
+# state transition (never across Discord HTTP calls) so concurrent clicks
+# stay atomic without stalling behind Discord's rate limits.
 EVENT_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def forget_event_state(message_id: int) -> None:
+    """Releases per-event runtime state when an event ends or is deleted."""
+    EVENT_LOCKS.pop(message_id, None)
+    _POST_IS_CARD.pop(message_id, None)
+    EVENT_REDRAWER.drop(message_id)
+    PROMPT_REDRAWER.drop(message_id)
 
 
 async def fetch_other_open_runs(
@@ -42,9 +50,19 @@ async def fetch_other_open_runs(
         if exclude_message_id is None or ev["message_id"] != exclude_message_id
     ]
     others.sort(key=lambda ev: ev["message_id"], reverse=True)
+    selected = others[:limit]
+    if not selected:
+        return []
+    signups_by_event = (
+        await db.get_signups_for_events([ev["message_id"] for ev in selected])
+        if hasattr(db, "get_signups_for_events")
+        else {
+            ev["message_id"]: await db.get_signups(ev["message_id"]) for ev in selected
+        }
+    )
     result: list[tuple[str, str, int]] = []
-    for ev in others[:limit]:
-        signups = await db.get_signups(ev["message_id"])
+    for ev in selected:
+        signups = signups_by_event.get(ev["message_id"], [])
         party, _waitlist = assign(ev["compo"], ev["size"], signups)
         open_spots = max(0, ev["size"] - len(party))
         url = (
@@ -84,9 +102,16 @@ def build_event_layout(
 
 
 # Which event posts are older Components v2 cards, by message id, learned as
-# messages are seen. Discord fixes the format when a message is created, so an
-# answer never goes stale; it only saves asking again.
+# messages are seen. Bounded so long-running processes never leak memory.
 _POST_IS_CARD: dict[int, bool] = {}
+_MAX_POST_CACHE = 4096
+
+
+def _remember_post_kind(message_id: int, is_card: bool) -> None:
+    if len(_POST_IS_CARD) >= _MAX_POST_CACHE and message_id not in _POST_IS_CARD:
+        # Evict oldest entry (dicts preserve insertion order).
+        _POST_IS_CARD.pop(next(iter(_POST_IS_CARD)), None)
+    _POST_IS_CARD[message_id] = is_card
 
 
 def show_live_counts(view, event, signups: list, lang: str):
@@ -135,8 +160,8 @@ def is_layout_card(message) -> bool | None:
     return bool(getattr(flags, "components_v2", False))
 
 
-async def post_is_card(channel, message_id: int) -> bool | None:
-    """Whether an event's message is a card, asking Discord once if unknown.
+async def post_is_card(channel, message_id: int, *, event=None, db=None) -> bool | None:
+    """Whether an event's message is a card, checking RAM -> DB -> Discord once.
 
     None when it cannot be found out (the message cannot be read); the caller
     then lets Discord's answer to the edit decide.
@@ -144,6 +169,15 @@ async def post_is_card(channel, message_id: int) -> bool | None:
     known = _POST_IS_CARD.get(message_id)
     if known is not None:
         return known
+    if event is not None:
+        try:
+            stored = event["is_card"]
+        except (KeyError, IndexError):
+            stored = None
+        if stored is not None:
+            kind = bool(stored)
+            _remember_post_kind(message_id, kind)
+            return kind
     fetch = getattr(channel, "fetch_message", None)
     if fetch is None:
         return None
@@ -153,7 +187,12 @@ async def post_is_card(channel, message_id: int) -> bool | None:
         return None
     kind = is_layout_card(message)
     if kind is not None:
-        _POST_IS_CARD[message_id] = kind
+        _remember_post_kind(message_id, kind)
+        if db is not None and hasattr(db, "set_event_is_card"):
+            try:
+                await db.set_event_is_card(message_id, kind)
+            except Exception:
+                pass
     return kind
 
 
@@ -208,14 +247,14 @@ async def deliver_event_post(
         sent = await action(view=card(), allowed_mentions=mentions)
         sent_id = getattr(sent, "id", None)
         if sent_id is not None:
-            _POST_IS_CARD[sent_id] = True
+            _remember_post_kind(sent_id, True)
         return sent
 
     message_id = event["message_id"]
     if layout_card is None:
         layout_card = _POST_IS_CARD.get(message_id)
     else:
-        _POST_IS_CARD[message_id] = layout_card
+        _remember_post_kind(message_id, layout_card)
 
     async def redraw_embed():
         kwargs: dict = {
@@ -249,9 +288,9 @@ async def deliver_event_post(
             err,
         )
         result = await redraw_embed()
-        _POST_IS_CARD[message_id] = False
+        _remember_post_kind(message_id, False)
         return result
-    _POST_IS_CARD[message_id] = True
+    _remember_post_kind(message_id, True)
     return result
 
 
@@ -264,30 +303,58 @@ async def refresh_event_message(client, event, *, include_view: bool = False) ->
     """
     from .views import SignupView
 
-    signups = await client.db.get_signups(event["message_id"])
-    classes = await client.db.get_main_classes(
-        event["guild_id"], [s["user_id"] for s in signups]
+    db = client.db
+    # Re-read event when available so coalesced redraws reflect latest details.
+    fresh = (
+        await db.get_event(event["message_id"]) if hasattr(db, "get_event") else None
     )
-    guild = client.get_guild(event["guild_id"])
-    lang = await i18n.resolve_lang(client.db, guild)
-    channel = client.get_channel(event["channel_id"])
+    current = fresh if fresh is not None else event
+    signups = await db.get_signups(current["message_id"])
+    classes = await db.get_main_classes(
+        current["guild_id"], [s["user_id"] for s in signups]
+    )
+    guild = client.get_guild(current["guild_id"])
+    lang = await i18n.resolve_lang(db, guild)
+    channel = client.get_channel(current["channel_id"])
     if channel is None:
-        channel = await client.fetch_channel(event["channel_id"])
-    message = channel.get_partial_message(event["message_id"])
+        channel = await client.fetch_channel(current["channel_id"])
+    message = channel.get_partial_message(current["message_id"])
     # The role buttons show live counts, so an open post always gets its
     # buttons redrawn with the roster. (`include_view` is kept for callers.)
-    view = SignupView(lang, event["compo"]) if event["status"] == "open" else None
+    view = SignupView(lang, current["compo"]) if current["status"] == "open" else None
     await deliver_event_post(
         message.edit,
-        event,
+        current,
         signups,
         classes,
         lang,
         fallback_view=view,
         guild=guild,
-        layout_card=await post_is_card(channel, event["message_id"]),
+        layout_card=await post_is_card(
+            channel, current["message_id"], event=current, db=db
+        ),
     )
     return signups
+
+
+async def coalesced_refresh_event(
+    client,
+    event,
+    *,
+    refresh_fn=None,
+    layout_card: bool | None = None,
+) -> None:
+    """Coalesces burst redraws of the same event post into at most 2 PATCHes.
+
+    Isolated clicks run immediately (zero extra latency); concurrent burst
+    clicks arriving while a Discord edit is in flight merge into one trailing
+    redraw from the latest DB snapshot.
+    """
+    message_id = event["message_id"]
+    if layout_card is not None:
+        _remember_post_kind(message_id, layout_card)
+    fn = refresh_event_message if refresh_fn is None else refresh_fn
+    await EVENT_REDRAWER.request(message_id, lambda: fn(client, event))
 
 
 def character_option(row, *, default: bool = False, guild=None) -> discord.SelectOption:

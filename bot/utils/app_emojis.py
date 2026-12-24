@@ -11,9 +11,10 @@ Role icons are the bot's own `kk_tank`, `kk_heal` and `kk_dps` application
 emojis when it has them (the shield, cross and sword on the role buttons),
 otherwise `config.EMOJI_TANK/HEAL/DPS`.
 
-Earlier versions uploaded their own drawn icons as `kk_*` application emojis.
-Those are no longer used anywhere; they are left in place so event posts made
-before this change keep their icons until they are redrawn.
+Per-guild class emoji mappings are cached in O(1) for live `discord.Guild`
+objects (invalidated on `on_guild_emojis_update`) and can be pre-indexed once
+per render via `guild_class_emoji_map()` so rendering a 200-player roster
+never rescans hundreds of server emojis per line.
 """
 
 from __future__ import annotations
@@ -32,25 +33,34 @@ _AVATAR_PREFIX = "kka_"
 # The bot's role icons, loaded at startup: role -> application emoji.
 _ROLE_ICONS: dict[str, discord.Emoji] = {}
 
+# Cached {class_name: discord.Emoji} for live discord.Guild instances.
+_GUILD_CLASS_CACHE: dict[int, dict[str, discord.Emoji]] = {}
+
 # The server's Aion 2 class emojis, matched by exact name only.
-_SERVER_CLASS_EMOJIS = (
-    "Gladiator",
-    "Templar",
-    "Assassin",
-    "Ranger",
-    "Sorcerer",
-    "Spiritmaster",
-    "Cleric",
-    "Chanter",
+_SERVER_CLASS_EMOJIS = frozenset(
+    (
+        "Gladiator",
+        "Templar",
+        "Assassin",
+        "Ranger",
+        "Sorcerer",
+        "Spiritmaster",
+        "Cleric",
+        "Chanter",
+    )
 )
 
 
-def _usable(emoji) -> bool:
-    """Whether the bot can actually show this server emoji.
+def invalidate_guild_emoji_cache(guild_id: int | None = None) -> None:
+    """Drops cached server class emojis when a guild's emojis change."""
+    if guild_id is None:
+        _GUILD_CLASS_CACHE.clear()
+    else:
+        _GUILD_CLASS_CACHE.pop(guild_id, None)
 
-    A server can restrict an emoji to certain roles; using one the bot is not
-    allowed to use would print its name as plain text instead of the icon.
-    """
+
+def _usable(emoji) -> bool:
+    """Whether the bot can actually show this server emoji."""
     check = getattr(emoji, "is_usable", None)
     if callable(check):
         try:
@@ -60,10 +70,37 @@ def _usable(emoji) -> bool:
     return bool(getattr(emoji, "available", True))
 
 
+def _scan_guild_class_emojis(guild) -> dict[str, discord.Emoji]:
+    found: dict[str, discord.Emoji] = {}
+    for emoji in getattr(guild, "emojis", None) or ():
+        name = getattr(emoji, "name", None)
+        if name in _SERVER_CLASS_EMOJIS and name not in found and _usable(emoji):
+            found[name] = emoji
+            if len(found) == len(_SERVER_CLASS_EMOJIS):
+                break
+    return found
+
+
+def guild_class_emoji_map(guild) -> dict[str, discord.Emoji]:
+    """{class_name: server Emoji} for `guild`, cached O(1) on live guilds."""
+    if guild is None:
+        return {}
+    if isinstance(guild, discord.Guild):
+        cached = _GUILD_CLASS_CACHE.get(guild.id)
+        if cached is not None:
+            return cached
+        mapping = _scan_guild_class_emojis(guild)
+        _GUILD_CLASS_CACHE[guild.id] = mapping
+        return mapping
+    return _scan_guild_class_emojis(guild)
+
+
 def guild_class_emoji(char_class: str | None, guild) -> discord.Emoji | None:
     """The server's own emoji named exactly after the class (`:Templar:`)."""
     if not char_class or guild is None or char_class not in _SERVER_CLASS_EMOJIS:
         return None
+    if isinstance(guild, discord.Guild):
+        return guild_class_emoji_map(guild).get(char_class)
     for emoji in getattr(guild, "emojis", None) or ():
         if emoji.name == char_class and _usable(emoji):
             return emoji
@@ -100,11 +137,7 @@ def set_role_icons(mapping: dict) -> None:
 
 
 async def sync_application_emojis(client) -> int:
-    """Loads the bot's role icons and removes leftover `kka_*` avatar emojis.
-
-    Best-effort: a network or permission error is logged and never blocks
-    startup. Returns how many avatar emojis were removed.
-    """
+    """Loads the bot's role icons and removes leftover `kka_*` avatar emojis."""
     try:
         existing = await client.fetch_application_emojis()
     except Exception:

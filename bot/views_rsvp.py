@@ -8,8 +8,9 @@ from . import checkin, i18n
 from .embeds import same_role_note
 from .errors import ViewErrorMixin
 from .logic import assign
+from .redraw import PROMPT_REDRAWER
 from .utils.rsvp import NO, YES
-from .views_common import EVENT_LOCKS, refresh_event_message
+from .views_common import EVENT_LOCKS, coalesced_refresh_event, refresh_event_message
 
 
 class RSVPView(ViewErrorMixin, discord.ui.View):
@@ -83,60 +84,83 @@ class RSVPView(ViewErrorMixin, discord.ui.View):
                 or not event["rsvp_sent"]
                 or event["rsvp_prompt_id"] != interaction.message.id
             ):
-                await interaction.followup.send(
-                    i18n.t("rsvp.inactive", lang), ephemeral=True
-                )
-                return
-            signups = await db.get_signups(message_id)
-            if user_id not in {s["user_id"] for s in signups}:
-                await interaction.followup.send(
-                    i18n.t("rsvp.sign_up_first", lang), ephemeral=True
-                )
-                return
-            party_before, _ = assign(event["compo"], event["size"], signups)
+                inactive = True
+            else:
+                inactive = False
+                signups = await db.get_signups(message_id)
+                not_signed = user_id not in {s["user_id"] for s in signups}
+                if not not_signed:
+                    party_before, _ = assign(event["compo"], event["size"], signups)
+                    now = time.time()
+                    if hasattr(db, "rsvp_respond_atomic"):
+                        await db.rsvp_respond_atomic(
+                            message_id, user_id, status, remove_signup=(status == NO)
+                        )
+                    else:
+                        if status == NO:
+                            await db.remove_signup(message_id, user_id)
+                        await db.set_rsvp(message_id, user_id, status)
+                    signups_mid = await db.get_signups(message_id)
+                    rsvps_mid = await db.get_rsvps(message_id)
+                    swaps = await checkin.run_autofill(
+                        client, event, now, signups=signups_mid, rsvps=rsvps_mid
+                    )
+                    signups_after = (
+                        await db.get_signups(message_id) if swaps else signups_mid
+                    )
+                    confirm_ids = await checkin.unconfirmed_ids(
+                        client, event, now, signups=signups_after, rsvps=rsvps_mid
+                    )
+                    party_after, waitlist_after = assign(
+                        event["compo"], event["size"], signups_after
+                    )
+                    changed = [s["user_id"] for s in party_before] != [
+                        s["user_id"] for s in party_after
+                    ]
+                    promo_messages = checkin.change_messages(
+                        event,
+                        party_before,
+                        party_after,
+                        swaps,
+                        lang,
+                        skip_user_id=user_id,
+                        confirm_ids=confirm_ids,
+                    )
+                    ack = self._ack(event, status, user_id, waitlist_after, lang)
 
-            if status == NO:
-                # Declining gives the seat up, exactly like Leave; the "no" is
-                # kept so the prompt still lists who can't make it.
-                await db.remove_signup(message_id, user_id)
-            await db.set_rsvp(message_id, user_id, status)
-            swaps = await checkin.run_autofill(client, event, time.time())
-            confirm_ids = await checkin.unconfirmed_ids(client, event, time.time())
-
-            party_after, waitlist_after = assign(
-                event["compo"], event["size"], await db.get_signups(message_id)
+        # All Discord HTTP calls run AFTER releasing EVENT_LOCKS[message_id],
+        # with prompt & card edits coalesced across bursts.
+        if inactive:
+            await interaction.followup.send(
+                i18n.t("rsvp.inactive", lang), ephemeral=True
             )
+            return
+        if not_signed:
+            await interaction.followup.send(
+                i18n.t("rsvp.sign_up_first", lang), ephemeral=True
+            )
+            return
+
+        async def _edit_prompt() -> None:
             embed = await checkin.build_prompt_embed(client, event, lang)
             await interaction.edit_original_response(embed=embed, view=self)
 
-            changed = [s["user_id"] for s in party_before] != [
-                s["user_id"] for s in party_after
-            ]
-            if changed or status == NO:
-                try:
-                    await refresh_event_message(client, event)
-                except discord.HTTPException:
-                    pass  # event message gone or not editable: the answer stands
-            await checkin.announce(
-                interaction.followup.send,
-                checkin.change_messages(
-                    event,
-                    party_before,
-                    party_after,
-                    swaps,
-                    lang,
-                    skip_user_id=user_id,
-                    confirm_ids=confirm_ids,
-                ),
-            )
-            # Tell the member privately what their tap did, where the prompt
-            # alone would leave them guessing.
-            ack = self._ack(event, status, user_id, waitlist_after, lang)
-            if ack:
-                try:
-                    await interaction.followup.send(ack, ephemeral=True)
-                except discord.HTTPException:
-                    pass
+        await PROMPT_REDRAWER.request(message_id, _edit_prompt)
+
+        if changed or status == NO:
+            try:
+                await coalesced_refresh_event(
+                    client, event, refresh_fn=refresh_event_message
+                )
+            except discord.HTTPException:
+                pass  # event message gone or not editable: the answer stands
+        if promo_messages:
+            await checkin.announce(interaction.followup.send, promo_messages)
+        if ack:
+            try:
+                await interaction.followup.send(ack, ephemeral=True)
+            except discord.HTTPException:
+                pass
 
     @staticmethod
     def _ack(event, status: str, user_id: int, waitlist: list, lang: str) -> str | None:

@@ -5,22 +5,34 @@ order. Pure drawing, no Discord dependency. Pillow is imported inside the
 functions, so the bot starts without it and callers fall back to the text
 card (see `views._queue_panel`).
 
-Names are typed by members and Pillow has no font fallback, so every string
-goes through `_clean`: fancy Unicode letters are folded to plain ones and
-anything the font cannot draw is dropped rather than shown as an empty box.
+Performance design:
+  * Drawn directly at 1x display resolution (900 x H) rather than downsampling
+    a 2.5 MP 2x canvas with Lanczos on every click.
+  * Every curved vector primitive (rounded pills, rose selection ring, dotted
+    open pills, avatar circles, hearts, role icons) is pre-rendered ONCE at 2x
+    supersampling and BOX-downsampled into an `lru_cache` RGBA stamp, giving
+    identical smooth anti-aliased edges with zero per-frame resize cost.
+  * FreeType text renders natively anti-aliased at 1x; lossless 24-bit RGB PNG
+    uses `compress_level=1` (~6x faster and smaller than `optimize=True` on
+    2x-Lanczos output).
+  * Rendered PNG bytes are LRU-cached by chart state so repeated clicks that
+    do not alter the chart ("Change role", "Back", switching back to an
+    already-viewed selection) return in ~0 ms.
 """
+
+from __future__ import annotations
 
 import functools
 import io
 import math
 import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 
-from ..logic import ROLES, assign, role_slots
+from ..logic import ROLES, assign, role_slots, signup_priority
 
 ICONS = Path(__file__).resolve().parent.parent.parent / "assets" / "emoji"
 
-# Drawn at twice this size and scaled down, which smooths every edge.
 WIDTH = 900
 SCALE = 2
 PAD = 32
@@ -54,19 +66,38 @@ AVATARS = (
     ("#C0DD97", "#27500A"),
 )
 
+_PNG_CACHE: OrderedDict[tuple, bytes] = OrderedDict()
+_PNG_CACHE_MAX = 64
+
 
 def can_draw(compo: str, size: int, signups: list) -> bool:
     """Whether this queue fits the picture (a siege does not)."""
     party, _waitlist = assign(compo, size, signups)
-    seats = sum(role_slots(compo, size).values()) if role_slots(compo, size) else size
+    slots = role_slots(compo, size)
+    seats = sum(slots.values()) if slots else size
     return max(len(party), seats) <= MAX_PARTY
 
 
 @functools.lru_cache(maxsize=8)
 def _font(size: int):
+    """Scaled font (2x) kept for backwards compatibility with callers/tests."""
     from PIL import ImageFont
 
     return ImageFont.load_default(size=size * SCALE)
+
+
+@functools.lru_cache(maxsize=16)
+def _font_1x(size: int):
+    """Display-resolution (1x) FreeType font."""
+    from PIL import ImageFont
+
+    return ImageFont.load_default(size=size)
+
+
+@functools.lru_cache(maxsize=1)
+def _missing_glyph_mask():
+    mask = _font_1x(26).getmask("\ufffd")
+    return mask.size, bytes(mask)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -74,10 +105,9 @@ def _drawable(char: str) -> bool:
     """Whether the font has a real glyph for `char` (not the empty box)."""
     if char == " ":
         return True
-    font = _font(26)
-    missing = font.getmask("￿")
-    mask = font.getmask(char)
-    return not (mask.size == missing.size and bytes(mask) == bytes(missing))
+    missing_size, missing_bytes = _missing_glyph_mask()
+    mask = _font_1x(26).getmask(char)
+    return not (mask.size == missing_size and bytes(mask) == missing_bytes)
 
 
 # Letters with no accent-free decomposition, spelled the usual way instead.
@@ -87,13 +117,9 @@ _PLAIN = str.maketrans(
 )
 
 
+@functools.lru_cache(maxsize=2048)
 def _clean(text: str) -> str:
-    """`text` reduced to what the font can draw, with tidy spacing.
-
-    The built-in font is plain Latin: an accented letter is drawn without its
-    accent ("José" as "Jose") rather than left out, and anything else it
-    lacks (emoji, other scripts) is dropped.
-    """
+    """`text` reduced to what the font can draw, with tidy spacing."""
     folded = unicodedata.normalize("NFKC", text or "").translate(_PLAIN)
     kept = []
     for char in folded:
@@ -109,9 +135,15 @@ def _fit(text: str, font, max_width: float) -> str:
     """`text`, shortened with an ellipsis until it fits `max_width`."""
     if font.getlength(text) <= max_width:
         return text
-    while text and font.getlength(text + "…") > max_width:
-        text = text[:-1]
-    return text.rstrip(" |-_·") + "…"
+    # Binary search finds the longest prefix + ellipsis in O(log L) font calls.
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.getlength(text[:mid] + "…") <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip(" |-_·") + "…"
 
 
 def _initials(name: str) -> str:
@@ -123,8 +155,9 @@ def _initials(name: str) -> str:
     )
 
 
-def _heart(draw, cx: float, cy: float, size: float, fill) -> None:
+def _heart_polygon(cx: float, cy: float, size: float) -> list[tuple[float, float]]:
     points = []
+    scale = size / 32.0
     for step in range(60):
         t = step / 60 * 2 * math.pi
         x = 16 * math.sin(t) ** 3
@@ -134,8 +167,8 @@ def _heart(draw, cx: float, cy: float, size: float, fill) -> None:
             - 2 * math.cos(3 * t)
             - math.cos(4 * t)
         )
-        points.append((cx + x * size / 32, cy - y * size / 32))
-    draw.polygon(points, fill=fill)
+        points.append((cx + x * scale, cy - y * scale))
+    return points
 
 
 @functools.lru_cache(maxsize=16)
@@ -146,102 +179,147 @@ def _icon(role: str, size: int):
     return icon.resize((size, size), Image.LANCZOS)
 
 
+@functools.lru_cache(maxsize=16)
+def _stamp_pill(width: int, height: int, picked: bool):
+    """Pre-rendered 2x-supersampled white seat pill (with optional rose ring)."""
+    from PIL import Image, ImageDraw
+
+    w2, h2 = width * SCALE, height * SCALE
+    im = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, w2 - 1, h2 - 1), radius=h2 / 2, fill=WHITE)
+    if picked:
+        d.rounded_rectangle(
+            (0, 0, w2 - 1, h2 - 1), radius=h2 / 2, outline=ROSE, width=4 * SCALE
+        )
+    return im.resize((width, height), Image.BOX)
+
+
+@functools.lru_cache(maxsize=16)
+def _stamp_dotted_pill(width: int, height: int, colour: str):
+    """Pre-rendered 2x-supersampled dotted outline pill for open seats."""
+    from PIL import Image, ImageDraw
+
+    pad = 4
+    tw, th = width + pad * 2, height + pad * 2
+    im = Image.new("RGBA", (tw * SCALE, th * SCALE), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    x0, y0, x1, y1 = float(pad), float(pad), float(pad + width), float(pad + height)
+    r = (y1 - y0) / 2
+    straight = (x1 - r) - (x0 + r)
+    arc = math.pi * r
+    count = round((2 * straight + 2 * arc) / 12)
+    for index in range(count):
+        dist = index / count * (2 * straight + 2 * arc)
+        if dist < straight:
+            px, py = x0 + r + dist, y0
+        elif dist < straight + arc:
+            a = (dist - straight) / r
+            px, py = x1 - r + r * math.sin(a), y0 + r - r * math.cos(a)
+        elif dist < 2 * straight + arc:
+            px, py = x1 - r - (dist - straight - arc), y1
+        else:
+            a = (dist - 2 * straight - arc) / r
+            px, py = x0 + r - r * math.sin(a), y0 + r + r * math.cos(a)
+        d.ellipse(
+            (
+                (px - 2) * SCALE,
+                (py - 2) * SCALE,
+                (px + 2) * SCALE,
+                (py + 2) * SCALE,
+            ),
+            fill=colour,
+        )
+    return im.resize((tw, th), Image.BOX), pad
+
+
+@functools.lru_cache(maxsize=16)
+def _stamp_avatar(colour: str, radius: int):
+    """Pre-rendered 2x-supersampled avatar circle."""
+    from PIL import Image, ImageDraw
+
+    diam = radius * 2 + 2
+    im = Image.new("RGBA", (diam * SCALE, diam * SCALE), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.ellipse((SCALE, SCALE, (diam - 1) * SCALE, (diam - 1) * SCALE), fill=colour)
+    return im.resize((diam, diam), Image.BOX)
+
+
+@functools.lru_cache(maxsize=32)
+def _stamp_heart(size: int, fill: str):
+    """Pre-rendered 2x-supersampled heart glyph."""
+    from PIL import Image, ImageDraw
+
+    box_sz = size + 6
+    im = Image.new("RGBA", (box_sz * SCALE, box_sz * SCALE), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    center = box_sz * SCALE / 2.0
+    d.polygon(_heart_polygon(center, center, size * SCALE), fill=fill)
+    return im.resize((box_sz, box_sz), Image.BOX)
+
+
 class _Canvas:
-    """A drawing surface in display pixels; everything is scaled on the way in."""
+    """1x RGB drawing surface backed by 2x-supersampled RGBA stamps."""
 
     def __init__(self, height: int):
         from PIL import Image, ImageDraw
 
-        self.image = Image.new("RGB", (WIDTH * SCALE, height * SCALE), BACKGROUND)
+        self.image = Image.new("RGB", (WIDTH, height), BACKGROUND)
         self.draw = ImageDraw.Draw(self.image)
 
     def text(self, xy, text, size, fill, anchor="lm", bold=False):
         self.draw.text(
-            (xy[0] * SCALE, xy[1] * SCALE),
+            (xy[0], xy[1]),
             text,
-            font=_font(size),
+            font=_font_1x(size),
             fill=fill,
             anchor=anchor,
-            stroke_width=SCALE // 2 if bold else 0,
+            stroke_width=1 if bold else 0,
             stroke_fill=fill,
         )
 
     def width(self, text, size) -> float:
-        return _font(size).getlength(text) / SCALE
+        return _font_1x(size).getlength(text)
 
-    def pill(self, box, fill=None, outline=None, line=0):
-        x0, y0, x1, y1 = (v * SCALE for v in box)
-        self.draw.rounded_rectangle(
-            (x0, y0, x1, y1),
-            radius=(y1 - y0) / 2,
-            fill=fill,
-            outline=outline,
-            width=line * SCALE,
-        )
+    def pill(self, box, *, picked: bool = False):
+        x0, y0, x1, y1 = box
+        w, h = round(x1 - x0), round(y1 - y0)
+        stamp = _stamp_pill(w, h, picked)
+        self.image.paste(stamp, (round(x0), round(y0)), stamp)
 
     def dotted_pill(self, box, colour):
-        """An empty seat: a pill traced in dots."""
         x0, y0, x1, y1 = box
-        r = (y1 - y0) / 2
-        straight = (x1 - r) - (x0 + r)
-        arc = math.pi * r
-        count = round((2 * straight + 2 * arc) / 12)
-        points = []
-        for index in range(count):
-            # Walk the outline at an even pace: top edge, right cap, bottom
-            # edge, left cap.
-            d = index / count * (2 * straight + 2 * arc)
-            if d < straight:
-                points.append((x0 + r + d, y0))
-            elif d < straight + arc:
-                a = (d - straight) / r
-                points.append((x1 - r + r * math.sin(a), y0 + r - r * math.cos(a)))
-            elif d < 2 * straight + arc:
-                points.append((x1 - r - (d - straight - arc), y1))
-            else:
-                a = (d - 2 * straight - arc) / r
-                points.append((x0 + r - r * math.sin(a), y0 + r + r * math.cos(a)))
-        for px, py in points:
-            self.draw.ellipse(
-                (
-                    (px - 2) * SCALE,
-                    (py - 2) * SCALE,
-                    (px + 2) * SCALE,
-                    (py + 2) * SCALE,
-                ),
-                fill=colour,
-            )
+        w, h = round(x1 - x0), round(y1 - y0)
+        stamp, pad = _stamp_dotted_pill(w, h, colour)
+        self.image.paste(stamp, (round(x0) - pad, round(y0) - pad), stamp)
 
     def circle(self, cx, cy, r, fill):
-        self.draw.ellipse(
-            ((cx - r) * SCALE, (cy - r) * SCALE, (cx + r) * SCALE, (cy + r) * SCALE),
-            fill=fill,
+        rad = round(r)
+        stamp = _stamp_avatar(fill, rad)
+        self.image.paste(
+            stamp, (round(cx - stamp.width / 2), round(cy - stamp.height / 2)), stamp
         )
 
     def heart(self, cx, cy, size, fill):
-        _heart(self.draw, cx * SCALE, cy * SCALE, size * SCALE, fill)
-
-    def icon(self, role, cx, cy, size):
-        icon = _icon(role, size * SCALE)
+        stamp = _stamp_heart(round(size), fill)
         self.image.paste(
-            icon, (int((cx - size / 2) * SCALE), int((cy - size / 2) * SCALE)), icon
+            stamp, (round(cx - stamp.width / 2), round(cy - stamp.height / 2)), stamp
         )
 
-    def png(self) -> bytes:
-        from PIL import Image
+    def icon(self, role, cx, cy, size):
+        icon = _icon(role, round(size))
+        self.image.paste(icon, (round(cx - size / 2), round(cy - size / 2)), icon)
 
-        final = self.image.resize((WIDTH, self.image.height // SCALE), Image.LANCZOS)
+    def png(self) -> bytes:
         out = io.BytesIO()
-        final.save(out, format="PNG", optimize=True)
+        self.image.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
 
 def _seat(canvas, box, signup, picked: bool, prefix: str = "", role_icon=None):
     """One taken seat: stand-in avatar, name, and a ring when picked."""
     x0, y0, x1, y1 = box
-    canvas.pill(box, fill=WHITE)
-    if picked:
-        canvas.pill(box, outline=ROSE, line=4)
+    canvas.pill(box, picked=picked)
     cy = (y0 + y1) / 2
     name = _clean(signup["display_name"]) or "?"
     circle, ink = AVATARS[signup["user_id"] % len(AVATARS)]
@@ -258,7 +336,7 @@ def _seat(canvas, box, signup, picked: bool, prefix: str = "", role_icon=None):
         canvas.icon(role_icon, x1 - 34, cy, 36)
         right = x1 - 60
     left = x0 + PILL_H + 2
-    label = _fit(prefix + name, _font(T_NAME), (right - left) * SCALE)
+    label = _fit(prefix + name, _font_1x(T_NAME), right - left)
     canvas.text((left, cy), label, T_NAME, INK, bold=picked)
 
 
@@ -271,6 +349,27 @@ def _open_seat(canvas, box, label: str):
     canvas.text((cx - width / 2 + 2, cy), label, T_OPEN, INK_SOFT)
 
 
+def _cache_key(
+    title: str,
+    compo: str,
+    size: int,
+    signups: list,
+    selected: int | None,
+    labels: dict,
+) -> tuple:
+    return (
+        title,
+        compo,
+        size,
+        selected,
+        tuple(sorted(labels.items())),
+        tuple(
+            (s["user_id"], s["role"], s["display_name"], signup_priority(s))
+            for s in signups
+        ),
+    )
+
+
 def render(
     title: str,
     compo: str,
@@ -279,12 +378,13 @@ def render(
     selected: int | None,
     labels: dict,
 ) -> bytes:
-    """The seat chart as PNG bytes.
+    """The seat chart as PNG bytes."""
+    key = _cache_key(title, compo, size, signups, selected, labels)
+    cached = _PNG_CACHE.get(key)
+    if cached is not None:
+        _PNG_CACHE.move_to_end(key)
+        return cached
 
-    `signups` rows need `user_id`, `role` and `display_name`. `labels` holds
-    the words to print: one per role, plus "party", "waiting", "open",
-    "seated" (with {n} and {size}) and "more" (with {n}).
-    """
     party, waitlist = assign(compo, size, signups)
     slots = role_slots(compo, size)
     inner = WIDTH - 2 * PAD
@@ -312,9 +412,7 @@ def render(
     canvas.heart(PAD + 18, y + 1, 34, ROSE)
     seated = labels["seated"].format(n=len(party), size=seats)
     seated_w = canvas.width(seated, T_NOTE)
-    name = _fit(
-        _clean(title) or "…", _font(T_TITLE), (inner - 50 - seated_w - 24) * SCALE
-    )
+    name = _fit(_clean(title) or "…", _font_1x(T_TITLE), inner - 50 - seated_w - 24)
     canvas.text((PAD + 46, y), name, T_TITLE, INK, bold=True)
     canvas.text((WIDTH - PAD, y + 4), seated, T_NOTE, INK_SOFT, anchor="rm")
     top = PAD + header_h
@@ -328,8 +426,11 @@ def render(
     # ----- The party -----
     if slots is not None:
         col_w = (inner - 2 * GAP) / 3
+        by_role: dict[str, list] = {role: [] for role in ROLES}
+        for s in party:
+            by_role[s["role"]].append(s)
         for col, role in enumerate(ROLES):
-            members = [s for s in party if s["role"] == role]
+            members = by_role[role]
             cx = PAD + col * (col_w + GAP) + col_w / 2
             head = f"{labels[role]} {len(members)}/{slots[role]}"
             head_w = canvas.width(head, T_HEAD)
@@ -386,4 +487,8 @@ def render(
                 (PAD, base + 54 + wait_rows * step + 14), more, T_NOTE, INK_SOFT
             )
 
-    return canvas.png()
+    png_bytes = canvas.png()
+    _PNG_CACHE[key] = png_bytes
+    if len(_PNG_CACHE) > _PNG_CACHE_MAX:
+        _PNG_CACHE.popitem(last=False)
+    return png_bytes

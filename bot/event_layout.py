@@ -21,7 +21,13 @@ from discord import ui
 
 from . import i18n, theme
 from .branding import ROSTER_BANNER_URL
-from .embeds import _class_icon, activity_emoji, roster_display_name, seat_label
+from .embeds import (
+    _class_icon,
+    activity_emoji,
+    escape_md,
+    roster_display_name,
+    seat_label,
+)
 from .errors import ViewErrorMixin
 from .logic import ROLES, assign, role_slots, split_groups
 from .utils import app_emojis
@@ -57,11 +63,13 @@ def member_line(
     role_suffix: str = "",
     fallback_role_icon: bool = False,
     guild=None,
+    emoji_map: dict | None = None,
 ) -> str:
     """One player: Aion 2 class icon (or class in words), display name, IGN."""
     char_class = _row_get(signup, "char_class") or classes.get(signup["user_id"])
     # The server's own Aion 2 class icon; without one, the class in words.
-    emblem = _class_icon(char_class, guild)
+    class_emblem = _class_icon(char_class, guild, emoji_map)
+    emblem = class_emblem
     if not emblem and fallback_role_icon:
         emblem = app_emojis.role_emoji(signup["role"])
 
@@ -78,8 +86,8 @@ def member_line(
     parts = [head]
     char_name = _row_get(signup, "char_name")
     if char_name and char_name.casefold() != raw_name.casefold():
-        parts.append(f"· {discord.utils.escape_markdown(char_name)}")
-    if char_class and not _class_icon(char_class, guild):
+        parts.append(f"· {escape_md(char_name)}")
+    if char_class and not class_emblem:
         parts.append(f"({char_class})")
     if role_suffix:
         parts.append(f"· {role_suffix}")
@@ -136,6 +144,7 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
     ):
         super().__init__(timeout=None)
         classes = classes or {}
+        emoji_map = app_emojis.guild_class_emoji_map(guild)
         party, waitlist = assign(event["compo"], event["size"], signups)
         cancelled = event["status"] == "cancelled"
         completed = event["status"] == "done"
@@ -144,6 +153,11 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
         full = len(party) >= size
         slots = role_slots(event["compo"], size)
         groups = _row_get(event, "groups") or 1
+        by_role: dict[str, list] | None = None
+        if slots is not None:
+            by_role = {role: [] for role in ROLES}
+            for s in party:
+                by_role[s["role"]].append(s)
 
         if ping_mention:
             self.add_item(ui.TextDisplay(ping_mention))
@@ -183,10 +197,9 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
 
         # All buttons together in one row, right under the header.
         if open_event:
-            by_role = {role: [s for s in party if s["role"] == role] for role in ROLES}
             action_row = ui.ActionRow()
             for role in ROLES:
-                if slots is not None:
+                if slots is not None and by_role is not None:
                     free = max(0, slots[role] - len(by_role[role]))
                     style = (
                         _ROLE_STYLES[role]
@@ -237,15 +250,15 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
         ) + (1 if waitlist else 0)
         section_cap = max(300, LAYOUT_TEXT_BUDGET // max(1, section_count))
 
-        if slots is not None:
-            by_role = {role: [s for s in party if s["role"] == role] for role in ROLES}
+        if slots is not None and by_role is not None:
             for role in ROLES:
                 members = by_role[role]
                 label = seat_label(role, event["compo"])
                 role_icon = app_emojis.role_emoji(role)
                 heading_line = f"{role_icon} **{label}** · {len(members)}/{slots[role]}"
                 lines = [heading_line] + [
-                    member_line(s, classes, guild=guild) for s in members
+                    member_line(s, classes, guild=guild, emoji_map=emoji_map)
+                    for s in members
                 ]
                 box.add_item(
                     ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small)
@@ -263,7 +276,13 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
                     group_name = i18n.t("event.group", lang, n=index)
                     head = f"⚔️ **{group_name}** · {len(members)}/{group_size}"
                     body = [
-                        member_line(s, classes, fallback_role_icon=True, guild=guild)
+                        member_line(
+                            s,
+                            classes,
+                            fallback_role_icon=True,
+                            guild=guild,
+                            emoji_map=emoji_map,
+                        )
                         for s in members
                     ]
                     group_blocks.append("\n".join([head] + (body or ["*—*"])))
@@ -281,7 +300,13 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
             else:
                 head = f"👥 **{i18n.t('event.party', lang)}** · {len(party)}/{size}"
                 lines = [head] + [
-                    member_line(s, classes, fallback_role_icon=True, guild=guild)
+                    member_line(
+                        s,
+                        classes,
+                        fallback_role_icon=True,
+                        guild=guild,
+                        emoji_map=emoji_map,
+                    )
                     for s in party
                 ]
                 box.add_item(
@@ -302,6 +327,7 @@ class EventLayoutView(ViewErrorMixin, ui.LayoutView):
                     if slots is not None
                     else "",
                     guild=guild,
+                    emoji_map=emoji_map,
                 )
                 for n, s in enumerate(waitlist, start=1)
             ]

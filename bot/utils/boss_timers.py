@@ -8,6 +8,7 @@ Two kinds of timer share the board:
   see, so members report them and the bot stores the next spawn.
 """
 
+import functools
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -76,6 +77,7 @@ class Schedule:
 _TIME = re.compile(r"(\d{1,2}):(\d{2})(?:/(\d{1,2})h)?")
 
 
+@functools.lru_cache(maxsize=64)
 def parse_schedule(spec: str) -> Schedule:
     """Reads "<days> <times>", e.g. "mon,thu,sat 21:30" or "daily 01:00/3h".
 

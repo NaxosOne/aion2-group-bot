@@ -5,7 +5,7 @@ from datetime import datetime
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 from .. import checkin, config, i18n, theme
 from ..actions import post_event, publish_event, resolve_channel, type_ping_role
@@ -13,6 +13,7 @@ from ..branding import brand
 from ..embeds import PRESENCE_ACTIVITY_EMOJI
 from ..errors import resilient_tick
 from ..logic import COMPO_OPEN, COMPO_STANDARD, COMPO_SUPPORT, assign
+from ..scheduler import EventDrivenLoop
 from ..utils.mentions import join_mentions, ping_permitted
 from ..utils.messages import parse_message_id
 from ..utils.permissions import member_is_moderator
@@ -21,7 +22,7 @@ from ..utils.text import truncate_field
 from ..utils.time_parse import ParseError, parse_when
 from ..utils.voice import voice_channel_name, voice_due, voice_is_stale
 from ..views import RSVPView
-from ..views_common import EVENT_LOCKS, archive_event_thread
+from ..views_common import EVENT_LOCKS, archive_event_thread, forget_event_state
 
 # A temporary voice channel is cleaned up this long after the event's start
 # even if nobody pressed Done.
@@ -75,34 +76,62 @@ class Groups(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._last_presence: str | None = None
+        self._scheduler = EventDrivenLoop(
+            bot,
+            "groups",
+            self._run_due_jobs,
+            self._next_wakeup,
+            max_sleep=600.0,
+        )
 
     async def cog_load(self):
-        self.rsvp_prompts.start()
-        self.checkin_autofill.start()
-        self.voice_channels.start()
-        self.recurring_events.start()
-        self.cleanup_events.start()
-        self.status.start()
+        if hasattr(self.bot.db, "add_schedule_change_listener"):
+            self.bot.db.add_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.start()
 
     async def cog_unload(self):
-        self.rsvp_prompts.cancel()
-        self.checkin_autofill.cancel()
-        self.voice_channels.cancel()
-        self.recurring_events.cancel()
-        self.cleanup_events.cancel()
-        self.status.cancel()
+        if hasattr(self.bot.db, "remove_schedule_change_listener"):
+            self.bot.db.remove_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.cancel()
+
+    async def _run_due_jobs(self) -> None:
+        await self.rsvp_prompts()
+        await self.checkin_autofill()
+        await self.voice_channels()
+        await self.recurring_events()
+        await self.cleanup_events()
+        await self.status()
+
+    def _next_wakeup(self, now: float) -> float | None:
+        if not hasattr(self.bot.db, "next_group_deadline"):
+            return now + 60.0
+        return self.bot.db.next_group_deadline(
+            int(now),
+            rsvp_window_s=config.RSVP_MINUTES * 60,
+            checkin_lead_s=config.RSVP_DEADLINE_MINUTES * 60,
+            voice_lead_s=config.REMINDER_MINUTES * 60,
+            voice_grace_s=VOICE_CLEANUP_GRACE,
+            cleanup_grace_s=config.EVENT_CLEANUP_HOURS * 3600,
+            recurrence_lead_s=RECURRENCE_LEAD,
+        )
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
         """Cancels an event whose message was deleted.
 
-        The RSVP loop only acts on open events; without this, a
-        deleted event message would leave its row 'open' and keep pinging the
-        party for an event whose message (and buttons) no longer exist.
+        Uses the O(1) in-memory open-event set so 99.99% of normal Discord
+        message deletions never touch SQLite.
         """
-        event = await self.bot.db.get_event(payload.message_id)
+        db = self.bot.db
+        if hasattr(db, "is_open_event_cached") and not db.is_open_event_cached(
+            payload.message_id
+        ):
+            return
+        event = await db.get_event(payload.message_id)
         if event is not None and event["status"] == "open":
-            await self.bot.db.set_status(payload.message_id, "cancelled")
+            await db.set_status(payload.message_id, "cancelled")
+            forget_event_state(payload.message_id)
             await archive_event_thread(self.bot, event["guild_id"], event["message_id"])
 
     # ----- /event -----
@@ -342,9 +371,18 @@ class Groups(commands.Cog):
             )
             return
 
+        db = self.bot.db
+        signups_by_event = (
+            await db.get_signups_for_events([ev["message_id"] for ev in events])
+            if hasattr(db, "get_signups_for_events")
+            else {
+                ev["message_id"]: await db.get_signups(ev["message_id"])
+                for ev in events
+            }
+        )
         lines = []
         for ev in events:
-            signups = await self.bot.db.get_signups(ev["message_id"])
+            signups = signups_by_event.get(ev["message_id"], [])
             party, waitlist = assign(ev["compo"], ev["size"], signups)
             when = (
                 f"<t:{ev['starts_at']}:R>"
@@ -429,7 +467,6 @@ class Groups(commands.Cog):
 
     # ----- RSVP prompts ("are you coming?") -----
 
-    @tasks.loop(seconds=60)
     @resilient_tick
     async def rsvp_prompts(self):
         now = int(time.time())
@@ -461,10 +498,6 @@ class Groups(commands.Cog):
             await self.bot.db.set_rsvp_prompt_id(event["message_id"], prompt.id)
         except discord.HTTPException:
             pass  # channel deleted or permissions revoked: skip
-
-    @rsvp_prompts.before_loop
-    async def _wait_ready_rsvp(self):
-        await self.bot.wait_until_ready()
 
     async def _channel(self, channel_id: int):
         channel = self.bot.get_channel(channel_id)
@@ -500,7 +533,6 @@ class Groups(commands.Cog):
 
     # ----- Check-in follow-up: unanswered seats go to the waitlist -----
 
-    @tasks.loop(seconds=60)
     @resilient_tick
     async def checkin_autofill(self):
         lead = config.RSVP_DEADLINE_MINUTES * 60
@@ -513,23 +545,14 @@ class Groups(commands.Cog):
             except discord.HTTPException:
                 pass  # channel deleted or permissions revoked: skip
 
-    @checkin_autofill.before_loop
-    async def _wait_ready_checkin(self):
-        await self.bot.wait_until_ready()
-
     # ----- Temporary voice channels -----
 
-    @tasks.loop(seconds=60)
     @resilient_tick
     async def voice_channels(self):
         now = int(time.time())
         lead = config.REMINDER_MINUTES * 60
         await self._open_due_voice(now, lead)
         await self._cleanup_stale_voice(now)
-
-    @voice_channels.before_loop
-    async def _wait_ready_voice(self):
-        await self.bot.wait_until_ready()
 
     async def _open_due_voice(self, now: int, lead: int):
         events = await self.bot.db.events_due_for_voice(now, lead, VOICE_CLEANUP_GRACE)
@@ -580,7 +603,6 @@ class Groups(commands.Cog):
 
     # ----- Cleaning up past events -----
 
-    @tasks.loop(minutes=10)
     @resilient_tick
     async def cleanup_events(self):
         """Removes the messages of events that ended over EVENT_CLEANUP_HOURS ago,
@@ -591,10 +613,6 @@ class Groups(commands.Cog):
         grace = config.EVENT_CLEANUP_HOURS * 3600
         for ev in await self.bot.db.events_to_clean(now, grace):
             await self.delete_event_listing(ev)
-
-    @cleanup_events.before_loop
-    async def _wait_ready_cleanup(self):
-        await self.bot.wait_until_ready()
 
     async def delete_event_listing(self, ev):
         """Deletes the event's message, its RSVP prompt if any, then its row.
@@ -615,11 +633,11 @@ class Groups(commands.Cog):
             except discord.HTTPException:
                 pass
         await archive_event_thread(self.bot, ev["guild_id"], ev["message_id"])
+        forget_event_state(ev["message_id"])
         await self.bot.db.delete_event(ev["message_id"])
 
     # ----- Recurring events -----
 
-    @tasks.loop(seconds=60)
     @resilient_tick
     async def recurring_events(self):
         now = int(time.time())
@@ -637,10 +655,6 @@ class Groups(commands.Cog):
                 await self._post_recurring_instance(rec, occurrence)
             except Exception:
                 continue  # channel gone/permissions/persist: skip this instance
-
-    @recurring_events.before_loop
-    async def _wait_ready_recurring(self):
-        await self.bot.wait_until_ready()
 
     async def _post_recurring_instance(self, rec, occurrence: int):
         guild = self.bot.get_guild(rec["guild_id"])
@@ -698,7 +712,6 @@ class Groups(commands.Cog):
         month = self.MONTHS_SHORT[dt.month - 1]
         return f"{self.DAYS_SHORT[dt.weekday()]} {month} {dt.day} {hm}"
 
-    @tasks.loop(minutes=5)
     @resilient_tick
     async def status(self):
         ev = await self.bot.db.next_upcoming_event(int(time.time()))
@@ -708,17 +721,16 @@ class Groups(commands.Cog):
             emoji = PRESENCE_ACTIVITY_EMOJI.get(
                 ev["activity"], config.DEFAULT_EMOJI_ACTIVITY["Other"]
             )
-            text = f"{emoji} {ev['title']} — {self._short_when(ev['starts_at'])}"
+            text = f"{emoji} {ev['title']} — {self._short_when(ev['starts_at'])}"[:100]
         else:
             text = "/event to start a group"
+        if text == self._last_presence:
+            return
         try:
-            await self.bot.change_presence(activity=discord.Game(name=text[:100]))
+            await self.bot.change_presence(activity=discord.Game(name=text))
+            self._last_presence = text
         except discord.HTTPException:
             pass
-
-    @status.before_loop
-    async def _wait_ready_status(self):
-        await self.bot.wait_until_ready()
 
 
 async def setup(bot: commands.Bot):

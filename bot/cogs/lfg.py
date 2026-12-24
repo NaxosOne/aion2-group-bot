@@ -14,13 +14,15 @@ import time
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 from .. import config, i18n, theme
 from ..branding import brand
 from ..embeds import ROLE_EMOJI, ROLE_LABEL
 from ..errors import ViewErrorMixin, resilient_tick
 from ..logic import ROLES
+from ..redraw import BOARD_REDRAWER
+from ..scheduler import EventDrivenLoop
 from ..utils.lfg import (
     AVAILABLE_DURATIONS,
     DEFAULT_AVAILABLE,
@@ -106,27 +108,31 @@ def build_lfg_embed(pool: list, available: list, lang: str, now: int) -> discord
 
 
 async def refresh_lfg_board(client, guild_id: int, lang: str) -> None:
-    """Redraws the guild's LFG board in place, if one has been posted."""
-    stored = await client.db.get_lfg_board(guild_id)
-    if stored is None:
-        return
-    channel_id, message_id = stored
-    channel = client.get_channel(channel_id)
-    if channel is None:
-        try:
-            channel = await client.fetch_channel(channel_id)
-        except discord.HTTPException:
+    """Redraws the guild's LFG board in place, coalesced across burst taps."""
+
+    async def _do() -> None:
+        stored = await client.db.get_lfg_board(guild_id)
+        if stored is None:
             return
-    now = int(time.time())
-    pool = await client.db.get_lfg_pool(guild_id, now)
-    available = await client.db.get_available(guild_id, now)
-    embed = build_lfg_embed(pool, available, lang, now)
-    try:
-        await channel.get_partial_message(message_id).edit(
-            embed=embed, view=LfgBoardView(lang)
-        )
-    except discord.HTTPException:
-        pass  # message deleted or permissions revoked
+        channel_id, message_id = stored
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await client.fetch_channel(channel_id)
+            except discord.HTTPException:
+                return
+        now = int(time.time())
+        pool = await client.db.get_lfg_pool(guild_id, now)
+        available = await client.db.get_available(guild_id, now)
+        embed = build_lfg_embed(pool, available, lang, now)
+        try:
+            await channel.get_partial_message(message_id).edit(
+                embed=embed, view=LfgBoardView(lang)
+            )
+        except discord.HTTPException:
+            pass  # message deleted or permissions revoked
+
+    await BOARD_REDRAWER.request(("lfg", guild_id), _do)
 
 
 class LfgActivitySelect(discord.ui.Select):
@@ -205,7 +211,6 @@ class LfgLookingView(ViewErrorMixin, discord.ui.View):
             None,
             expires_at,
         )
-        await refresh_lfg_board(interaction.client, interaction.guild_id, self.lang)
         await interaction.response.edit_message(
             content=i18n.t(
                 "lfg.looking_added",
@@ -217,6 +222,7 @@ class LfgLookingView(ViewErrorMixin, discord.ui.View):
             embed=None,
             view=None,
         )
+        await refresh_lfg_board(interaction.client, interaction.guild_id, self.lang)
 
 
 class LfgBoardView(ViewErrorMixin, discord.ui.View):
@@ -263,11 +269,11 @@ class LfgBoardView(ViewErrorMixin, discord.ui.View):
         on = await db.toggle_available(
             interaction.guild_id, interaction.user.id, now, expires_at
         )
-        await refresh_lfg_board(interaction.client, interaction.guild_id, lang)
         key = "lfg.available_on" if on else "lfg.available_off"
         await interaction.response.send_message(
             i18n.t(key, lang, duration=DEFAULT_AVAILABLE), ephemeral=True
         )
+        await refresh_lfg_board(interaction.client, interaction.guild_id, lang)
 
     @discord.ui.button(
         label="Stop looking",
@@ -279,9 +285,9 @@ class LfgBoardView(ViewErrorMixin, discord.ui.View):
         db = interaction.client.db
         lang = await i18n.resolve_lang(db, interaction.guild)
         removed = await db.remove_lfg(interaction.guild_id, interaction.user.id)
-        await refresh_lfg_board(interaction.client, interaction.guild_id, lang)
         key = "lfg.stopped" if removed else "lfg.not_looking"
         await interaction.response.send_message(i18n.t(key, lang), ephemeral=True)
+        await refresh_lfg_board(interaction.client, interaction.guild_id, lang)
 
 
 @app_commands.guild_only()
@@ -294,12 +300,28 @@ class Lfg(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._scheduler = EventDrivenLoop(
+            bot,
+            "lfg_prune",
+            self.prune_loop,
+            self._next_wakeup,
+            max_sleep=600.0,
+        )
+
+    def _next_wakeup(self, now: float) -> float | None:
+        if hasattr(self.bot.db, "next_lfg_expiry"):
+            return self.bot.db.next_lfg_expiry()
+        return now + 300.0
 
     async def cog_load(self):
-        self.prune_loop.start()
+        if hasattr(self.bot.db, "add_schedule_change_listener"):
+            self.bot.db.add_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.start()
 
     async def cog_unload(self):
-        self.prune_loop.cancel()
+        if hasattr(self.bot.db, "remove_schedule_change_listener"):
+            self.bot.db.remove_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.cancel()
 
     @lfg.command(
         name="looking", description="Tell the server you're looking for a group"
@@ -332,7 +354,6 @@ class Lfg(commands.Cog):
             note.strip() if note else None,
             expires_at,
         )
-        await refresh_lfg_board(self.bot, interaction.guild_id, lang)
         await interaction.response.send_message(
             i18n.t(
                 "lfg.looking_added",
@@ -343,6 +364,7 @@ class Lfg(commands.Cog):
             ),
             ephemeral=True,
         )
+        await refresh_lfg_board(self.bot, interaction.guild_id, lang)
 
     @lfg.command(name="stop", description="Stop looking (one activity, or all)")
     @app_commands.describe(activity="Leave empty to stop looking for everything")
@@ -358,9 +380,9 @@ class Lfg(commands.Cog):
             interaction.user.id,
             activity.value if activity else None,
         )
-        await refresh_lfg_board(self.bot, interaction.guild_id, lang)
         key = "lfg.stopped" if removed else "lfg.not_looking"
         await interaction.response.send_message(i18n.t(key, lang), ephemeral=True)
+        await refresh_lfg_board(self.bot, interaction.guild_id, lang)
 
     @lfg.command(
         name="available",
@@ -382,20 +404,20 @@ class Lfg(commands.Cog):
             await self.bot.db.remove_available(
                 interaction.guild_id, interaction.user.id
             )
-            await refresh_lfg_board(self.bot, interaction.guild_id, lang)
             await interaction.response.send_message(
                 i18n.t("lfg.available_off", lang), ephemeral=True
             )
+            await refresh_lfg_board(self.bot, interaction.guild_id, lang)
             return
         window = duration.value if duration else DEFAULT_AVAILABLE
         expires_at = int(time.time()) + AVAILABLE_DURATIONS[window]
         await self.bot.db.set_available(
             interaction.guild_id, interaction.user.id, expires_at
         )
-        await refresh_lfg_board(self.bot, interaction.guild_id, lang)
         await interaction.response.send_message(
             i18n.t("lfg.available_on", lang, duration=window), ephemeral=True
         )
+        await refresh_lfg_board(self.bot, interaction.guild_id, lang)
 
     @lfg.command(
         name="board",
@@ -439,29 +461,30 @@ class Lfg(commands.Cog):
             i18n.t("lfg.board_posted", lang, link=message.jump_url), ephemeral=True
         )
 
-    @tasks.loop(minutes=5)
     @resilient_tick
     async def prune_loop(self):
-        """Drops expired entries and refreshes the boards that changed."""
+        """Drops expired entries and refreshes only the boards that changed."""
         now = int(time.time())
-        pruned = await self.bot.db.prune_lfg(now)
-        pruned += await self.bot.db.prune_available(now)
-        if not pruned:
-            return
+        if hasattr(self.bot.db, "prune_lfg_guilds"):
+            affected = await self.bot.db.prune_lfg_guilds(now)
+            if not affected:
+                return
+        else:
+            pruned = await self.bot.db.prune_lfg(now)
+            pruned += await self.bot.db.prune_available(now)
+            if not pruned:
+                return
+            affected = None
         for row in await self.bot.db.guilds_with_lfg_board():
-            # One guild's failure must never kill the loop for every server.
+            gid = row["guild_id"]
+            if affected is not None and gid not in affected:
+                continue
             try:
-                guild = self.bot.get_guild(row["guild_id"])
+                guild = self.bot.get_guild(gid)
                 lang = await i18n.resolve_lang(self.bot.db, guild)
-                await refresh_lfg_board(self.bot, row["guild_id"], lang)
+                await refresh_lfg_board(self.bot, gid, lang)
             except Exception:
-                log.exception(
-                    "Failed to refresh the LFG board for guild %s", row["guild_id"]
-                )
-
-    @prune_loop.before_loop
-    async def _wait_ready(self):
-        await self.bot.wait_until_ready()
+                log.exception("Failed to refresh the LFG board for guild %s", gid)
 
 
 async def setup(bot: commands.Bot):

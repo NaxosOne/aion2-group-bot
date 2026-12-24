@@ -1,5 +1,7 @@
 """Building the embed (the rich message) that displays an event."""
 
+import functools
+
 import discord
 
 from . import config, i18n, theme
@@ -9,13 +11,22 @@ from .logic import (
     ROLES,
     assign,
     has_role_seats,
-    missing_slots,
     role_slots,
     split_groups,
 )
 from .utils import app_emojis
 from .utils.rsvp import checkin_tally
 from .utils.text import truncate_field
+
+_MD_SPECIAL = frozenset("\\*_~|`>-[#")
+
+
+@functools.lru_cache(maxsize=2048)
+def escape_md(text: str) -> str:
+    """Cached markdown escaper with a zero-regex fast path for plain names."""
+    if not any(ch in _MD_SPECIAL for ch in text):
+        return text
+    return discord.utils.escape_markdown(text)
 
 
 def _with_legacy_labels(mapping: dict) -> dict:
@@ -96,7 +107,7 @@ def _row_get(row, key: str):
 ROLE_SQUARE = {"tank": "🟦", "heal": "🟩", "dps": "🟥"}
 
 
-def _class_icon(char_class: str | None, guild) -> str:
+def _class_icon(char_class: str | None, guild, emoji_map: dict | None = None) -> str:
     """The Aion 2 class icon to show, or "" when there is none to show.
 
     The server's own class emoji (`:Templar:` …) first, then a custom emoji
@@ -105,7 +116,10 @@ def _class_icon(char_class: str | None, guild) -> str:
     """
     if not char_class:
         return ""
-    server = app_emojis.guild_class_emoji(char_class, guild)
+    if emoji_map is not None:
+        server = emoji_map.get(char_class)
+    else:
+        server = app_emojis.guild_class_emoji(char_class, guild)
     if server is not None:
         return str(server)
     configured = str(config.CLASS_EMOJI.get(char_class, "") or "")
@@ -113,14 +127,7 @@ def _class_icon(char_class: str | None, guild) -> str:
 
 
 def roster_display_name(signup, guild=None) -> tuple[str, str]:
-    """The player's display name for roster lines: `(raw, markdown_safe)`.
-
-    Plain display names instead of raw `<@user_id>` mentions keep Discord's
-    mobile client from rendering uncached guild members as `@unknown-user` on
-    sign-up cards (which suppress pings). Prefers the live guild member
-    nickname when cached, then the stored signup display name, then character
-    name, falling back to `<@user_id>` only if no name is available.
-    """
+    """The player's display name for roster lines: `(raw, markdown_safe)`."""
     raw = ""
     if guild is not None:
         get_member = getattr(guild, "get_member", None)
@@ -133,30 +140,28 @@ def roster_display_name(signup, guild=None) -> tuple[str, str]:
         raw = (_row_get(signup, "char_name") or "").strip()
     if not raw:
         return "", f"<@{signup['user_id']}>"
-    return raw, discord.utils.escape_markdown(raw)
+    return raw, escape_md(raw)
 
 
-def _seat_line(signup, classes: dict, guild=None, compact: int = 0) -> str:
-    """One player: class icon, display name, then their in-game name if different.
-
-    `<:Templar:…> **Kael** · Kratos`. A player whose class has no icon gets the
-    class in words instead (`**Kael** · Kratos · *Templar*`), so the class can
-    always be told at a glance. `compact` shortens the line for a roster too
-    long for its field (see `_fit`): 1 drops the in-game name, 2 writes the
-    class as a word instead of the icon (a word is far shorter than the
-    ~35-character icon code), 3 keeps only the plain name, so even a very long
-    queue lists everyone rather than cutting people off.
-    """
+def _seat_line(
+    signup,
+    classes: dict,
+    guild=None,
+    compact: int = 0,
+    *,
+    emoji_map: dict | None = None,
+) -> str:
+    """One player: class icon, display name, then their in-game name if different."""
     raw, safe = roster_display_name(signup, guild)
     if compact >= 3:
         return safe
     shown = f"**{safe}**" if raw else safe
     char_class = _row_get(signup, "char_class") or classes.get(signup["user_id"])
-    icon = _class_icon(char_class, guild) if compact < 2 else ""
+    icon = _class_icon(char_class, guild, emoji_map) if compact < 2 else ""
     line = f"{icon} {shown}" if icon else shown
     name = _row_get(signup, "char_name")
     if compact < 1 and name and name.casefold() != raw.casefold():
-        line += f" · {discord.utils.escape_markdown(name)}"
+        line += f" · {escape_md(name)}"
     if char_class and not icon:
         line += f" · *{char_class}*"
     return line
@@ -168,11 +173,9 @@ _TIGHTEN = (0, 1, 2, 3)
 
 
 def _units(text: str) -> int:
-    """Length the way Discord may count it: UTF-16 units, so 🛡️ weighs 2.
-
-    Counting this way is never less than the plain character count, so a field
-    that fits here fits under either rule.
-    """
+    """Length the way Discord may count it: UTF-16 units, so 🛡️ weighs 2."""
+    if text.isascii():
+        return len(text)
     return len(text.encode("utf-16-le")) // 2
 
 
@@ -206,23 +209,21 @@ def _role_field_value(
     guild=None,
     cap: int = 1024,
     waiting: list = (),
+    emoji_map: dict | None = None,
 ) -> str:
-    """A role column: its players, its open seats, then who is waiting for it.
-
-    Waiting players sit at the bottom of their own role's column, marked ⏳
-    and numbered by their place in line for that role: a freed seat only ever
-    goes to the next player waiting in the same role.
-    """
+    """A role column: its players, its open seats, then who is waiting for it."""
     slot = i18n.t("event.open_slot", lang)
 
     def render(compact: int, *, merged: bool = True) -> str:
-        parts = [_seat_line(s, classes, guild, compact) for s in members]
+        parts = [
+            _seat_line(s, classes, guild, compact, emoji_map=emoji_map) for s in members
+        ]
         if open_count > 1 and merged:
             parts.append(f"♡ *{slot}* ×{open_count}")
         else:
             parts.extend([f"♡ *{slot}*"] * max(0, open_count))
         parts.extend(
-            f"⏳ {i}. {_seat_line(s, classes, guild, compact)}"
+            f"⏳ {i}. {_seat_line(s, classes, guild, compact, emoji_map=emoji_map)}"
             for i, s in enumerate(waiting, start=1)
         )
         return "\n".join(parts) if parts else "*—*"
@@ -231,28 +232,31 @@ def _role_field_value(
     return full if _units(full) <= cap else _fit(render, cap)
 
 
-def _role_led_lines(members: list, classes: dict, guild, compact: int) -> list[str]:
+def _role_led_lines(
+    members: list, classes: dict, guild, compact: int, emoji_map: dict | None = None
+) -> list[str]:
     """Players of a party without role columns, each led by their role icon."""
     return [
-        f"{ROLE_EMOJI[s['role']]} {_seat_line(s, classes, guild, compact)}"
+        f"{ROLE_EMOJI[s['role']]} "
+        f"{_seat_line(s, classes, guild, compact, emoji_map=emoji_map)}"
         for s in members
     ]
 
 
 def _add_party_field(
-    embed: discord.Embed, name: str, members: list, classes: dict, guild, cap: int
+    embed: discord.Embed,
+    name: str,
+    members: list,
+    classes: dict,
+    guild,
+    cap: int,
+    emoji_map: dict | None = None,
 ) -> None:
-    """The open party: one list while it fits, three columns once it does not.
-
-    A 25-seat sign-up list with server icons is well past one field's 1024
-    characters; cutting it there would hide half the party. It flows into
-    three side-by-side columns instead (read down, then across), and only
-    tightens the lines if even that is not enough.
-    """
+    """The open party: one list while it fits, three columns once it does not."""
     if not members:
         embed.add_field(name=name, value="*—*", inline=False)
         return
-    full = "\n".join(_role_led_lines(members, classes, guild, 0))
+    full = "\n".join(_role_led_lines(members, classes, guild, 0, emoji_map))
     if _units(full) <= cap:
         embed.add_field(name=name, value=full, inline=False)
         return
@@ -260,7 +264,7 @@ def _add_party_field(
     per_column = -(-len(members) // 3)
 
     def columns(compact: int) -> list[str]:
-        lines = _role_led_lines(members, classes, guild, compact)
+        lines = _role_led_lines(members, classes, guild, compact, emoji_map)
         return [
             "\n".join(lines[i : i + per_column])
             for i in range(0, len(lines), per_column)
@@ -276,13 +280,20 @@ def _add_party_field(
         embed.add_field(name=name if index == 0 else "​", value=value, inline=True)
 
 
-def _waitlist_value(waitlist: list, classes: dict, event, guild, cap: int) -> str:
+def _waitlist_value(
+    waitlist: list,
+    classes: dict,
+    event,
+    guild,
+    cap: int,
+    emoji_map: dict | None = None,
+) -> str:
     """The waitlist on one line: `1. <icon> @Late (Tank) · 2. …`."""
     with_roles = role_slots(event["compo"], event["size"]) is not None
 
     def render(compact: int) -> str:
         return " · ".join(
-            f"{i}. {_seat_line(s, classes, guild, compact)}"
+            f"{i}. {_seat_line(s, classes, guild, compact, emoji_map=emoji_map)}"
             + (f" ({seat_label(s['role'], event['compo'])})" if with_roles else "")
             for i, s in enumerate(waitlist, start=1)
         )
@@ -330,6 +341,7 @@ def build_event_embed(
     members who filled in their /profile.
     """
     classes = classes or {}
+    emoji_map = app_emojis.guild_class_emoji_map(guild)
     party, waitlist = assign(event["compo"], event["size"], signups)
     cancelled = event["status"] == "cancelled"
     completed = event["status"] == "done"
@@ -351,10 +363,6 @@ def build_event_embed(
         lines.append(f"🕘 **<t:{event['starts_at']}:F>** · <t:{event['starts_at']}:R>")
     if event["description"]:
         lines.extend(_with_note_label(event["description"], lang))
-
-    missing = (
-        missing_slots(event["compo"], event["size"], signups) if open_event else {}
-    )
 
     if cancelled:
         colour = COLOUR_CANCELLED
@@ -387,8 +395,14 @@ def build_event_embed(
     )
 
     if slots is not None:
-        by_role = {role: [s for s in party if s["role"] == role] for role in ROLES}
+        by_role: dict[str, list] = {role: [] for role in ROLES}
+        for s in party:
+            by_role[s["role"]].append(s)
+        wait_by_role: dict[str, list] = {role: [] for role in ROLES}
+        for s in waitlist:
+            wait_by_role[s["role"]].append(s)
         for role in ROLES:
+            open_count = max(0, slots[role] - len(by_role[role])) if open_event else 0
             embed.add_field(
                 name=(
                     f"{ROLE_SQUARE[role]} "
@@ -398,11 +412,12 @@ def build_event_embed(
                 value=_role_field_value(
                     by_role[role],
                     classes,
-                    missing.get(role, 0),
+                    open_count,
                     lang,
                     guild=guild,
                     cap=field_cap,
-                    waiting=[s for s in waitlist if s["role"] == role],
+                    waiting=wait_by_role[role],
+                    emoji_map=emoji_map,
                 ),
                 inline=True,
             )
@@ -418,7 +433,9 @@ def build_event_embed(
                 ),
                 value=_fit(
                     lambda compact, members=members: (
-                        "\n".join(_role_led_lines(members, classes, guild, compact))
+                        "\n".join(
+                            _role_led_lines(members, classes, guild, compact, emoji_map)
+                        )
                         or "*—*"
                     ),
                     field_cap,
@@ -434,6 +451,7 @@ def build_event_embed(
             guild,
             # Up to three columns share the budget with the waitlist.
             min(1024, EMBED_FIELD_BUDGET // (3 + (1 if separate_waitlist else 0))),
+            emoji_map=emoji_map,
         )
 
     if separate_waitlist:
@@ -442,7 +460,9 @@ def build_event_embed(
         embed.add_field(
             name="\u200b",
             value=head
-            + _waitlist_value(waitlist, classes, event, guild, field_cap - len(head)),
+            + _waitlist_value(
+                waitlist, classes, event, guild, field_cap - len(head), emoji_map
+            ),
             inline=False,
         )
 

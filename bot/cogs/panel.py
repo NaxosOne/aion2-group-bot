@@ -13,6 +13,7 @@ accept text fields — dropdowns have to live in a message:
      description — plus a free-text name when the type is "Other").
 """
 
+import asyncio
 import logging
 import time
 
@@ -502,10 +503,9 @@ class Panel(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
 
-        # Redraw every open event with the current layout and buttons. A post
-        # made as a column embed cannot be edited into the card, so it is
-        # posted again and its sign-ups move with it. Oldest first, so the
-        # reposted events keep their order in the channel.
+        # Redraw every open event with the current layout and buttons. Within
+        # each channel events stay oldest-first so reposted posts keep their
+        # order; independent channels run concurrently up to a small cap.
         events_done = 0
         events_moved = 0
         left_behind: list[str] = []
@@ -514,34 +514,53 @@ class Panel(commands.Cog):
             await db.get_open_events(interaction.guild_id),
             key=lambda ev: ev["message_id"],
         )
+        by_channel: dict[int, list] = {}
         for event in open_events:
-            channel = self.bot.get_channel(event["channel_id"])
+            by_channel.setdefault(event["channel_id"], []).append(event)
+
+        sem = asyncio.Semaphore(5)
+
+        async def _process_channel(channel_id: int, evs: list) -> None:
+            nonlocal events_done, events_moved
+            channel = self.bot.get_channel(channel_id)
             if channel is None:
-                continue
-            # An event already under way is left alone: it is cleaned up soon.
-            started = event["starts_at"] is not None and event["starts_at"] < now
-            try:
-                is_card = await post_is_card(channel, event["message_id"])
-                # A post from the column-embed period cannot be edited into
-                # the card, so it is posted again; a card is redrawn in place.
-                if is_card is False and not started:
-                    result = await repost_event(self.bot, event)
-                    if result is None:
-                        continue
-                    events_moved += 1
-                    if not result.old_deleted:
-                        left_behind.append(
-                            f"https://discord.com/channels/{event['guild_id']}"
-                            f"/{event['channel_id']}/{event['message_id']}"
+                return
+            async with sem:
+                for event in evs:
+                    # An event already under way is left alone: cleaned up soon.
+                    started = (
+                        event["starts_at"] is not None and event["starts_at"] < now
+                    )
+                    try:
+                        is_card = await post_is_card(
+                            channel, event["message_id"], event=event, db=db
                         )
-                else:
-                    await refresh_event_message(self.bot, event, include_view=True)
-                    events_done += 1
-            except discord.HTTPException:
-                continue
-            except Exception:
-                log.exception("Could not redeploy event %s", event["message_id"])
-                continue
+                        if is_card is False and not started:
+                            result = await repost_event(self.bot, event)
+                            if result is None:
+                                continue
+                            events_moved += 1
+                            if not result.old_deleted:
+                                left_behind.append(
+                                    f"https://discord.com/channels/{event['guild_id']}"
+                                    f"/{event['channel_id']}/{event['message_id']}"
+                                )
+                        else:
+                            await refresh_event_message(
+                                self.bot, event, include_view=True
+                            )
+                            events_done += 1
+                    except discord.HTTPException:
+                        continue
+                    except Exception:
+                        log.exception(
+                            "Could not redeploy event %s", event["message_id"]
+                        )
+                        continue
+
+        await asyncio.gather(
+            *(_process_channel(cid, evs) for cid, evs in by_channel.items())
+        )
 
         # Refresh the panel in place when we know where it is.
         panel_done = False

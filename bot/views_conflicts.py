@@ -18,7 +18,7 @@ import discord
 from . import checkin, i18n
 from .errors import ViewErrorMixin
 from .logic import assign
-from .views_common import EVENT_LOCKS, refresh_event_message
+from .views_common import EVENT_LOCKS, coalesced_refresh_event, refresh_event_message
 from .views_quick_profile import QuickClassView
 
 
@@ -64,13 +64,8 @@ async def remove_users_from_events(
                     removed += 1
             if not removed:
                 continue
-            swaps = await checkin.run_autofill(client, event, time.time())
-            try:
-                await refresh_event_message(client, event)
-            except discord.HTTPException:
-                pass
-            await checkin.sync_prompt(client, event)
-
+            now = time.time()
+            swaps = await checkin.run_autofill(client, event, now)
             signups_after = await db.get_signups(msg_id)
             party_after, _ = assign(event["compo"], event["size"], signups_after)
             messages = checkin.change_messages(
@@ -79,18 +74,27 @@ async def remove_users_from_events(
                 party_after,
                 list(swaps),
                 lang,
-                confirm_ids=await checkin.unconfirmed_ids(client, event, time.time()),
+                confirm_ids=await checkin.unconfirmed_ids(
+                    client, event, now, signups=signups_after
+                ),
             )
-            if messages:
-                channel = client.get_channel(event["channel_id"])
-                if channel is None:
-                    try:
-                        channel = await client.fetch_channel(event["channel_id"])
-                    except discord.HTTPException:
-                        channel = None
-                if channel is not None:
-                    await checkin.announce(channel.send, messages)
-            summary.append((event["title"], removed))
+        try:
+            await coalesced_refresh_event(
+                client, event, refresh_fn=refresh_event_message
+            )
+        except discord.HTTPException:
+            pass
+        await checkin.sync_prompt(client, event)
+        if messages:
+            channel = client.get_channel(event["channel_id"])
+            if channel is None:
+                try:
+                    channel = await client.fetch_channel(event["channel_id"])
+                except discord.HTTPException:
+                    channel = None
+            if channel is not None:
+                await checkin.announce(channel.send, messages)
+        summary.append((event["title"], removed))
     return summary
 
 
@@ -210,37 +214,43 @@ class SwitchRunView(ViewErrorMixin, discord.ui.View):
         )
 
         async with EVENT_LOCKS[target["message_id"]]:
-            message, party_before = await self.signups.perform_join(
+            (
+                message,
+                party_before,
+                party_after,
+                promo_messages,
+            ) = await self.signups._perform_join_with_diff(
                 interaction, target, self.role, self.chosen_char, self.lang
             )
-            if left:
-                message += "\n" + i18n.t(
-                    "signup.left_other_runs",
-                    self.lang,
-                    runs=", ".join(f"**{title}**" for title, _ in left),
-                )
-            next_view = None
-            if len(self.characters) > 1:
-                next_view = CharacterPicker(
-                    self.signups,
-                    target,
-                    self.role,
-                    self.characters,
-                    current_id=self.chosen_char["id"],
-                    switching=True,
-                    lang=self.lang,
-                    guild=self.guild,
-                )
-                message += f"\n{i18n.t('signup.pick_switch_hint', self.lang)}"
-            elif not self.characters:
-                next_view = QuickClassView(
-                    target, self.role, self.lang, guild=self.guild
-                )
-                message += f"\n{i18n.t('signup.quick_class_prompt', self.lang)}"
-            await interaction.response.edit_message(content=message, view=next_view)
-            await refresh_event_message(interaction.client, target)
-            await checkin.sync_prompt(interaction.client, target)
-            await self.signups.announce_promoted(interaction, target, party_before)
+        if left:
+            message += "\n" + i18n.t(
+                "signup.left_other_runs",
+                self.lang,
+                runs=", ".join(f"**{title}**" for title, _ in left),
+            )
+        next_view = None
+        if len(self.characters) > 1:
+            next_view = CharacterPicker(
+                self.signups,
+                target,
+                self.role,
+                self.characters,
+                current_id=self.chosen_char["id"],
+                switching=True,
+                lang=self.lang,
+                guild=self.guild,
+            )
+            message += f"\n{i18n.t('signup.pick_switch_hint', self.lang)}"
+        elif not self.characters:
+            next_view = QuickClassView(target, self.role, self.lang, guild=self.guild)
+            message += f"\n{i18n.t('signup.quick_class_prompt', self.lang)}"
+        await interaction.response.edit_message(content=message, view=next_view)
+        await coalesced_refresh_event(
+            interaction.client, target, refresh_fn=refresh_event_message
+        )
+        await checkin.sync_prompt(interaction.client, target)
+        if promo_messages:
+            await checkin.announce(interaction.followup.send, promo_messages)
 
 
 class ClearOtherSignupsView(ViewErrorMixin, discord.ui.View):

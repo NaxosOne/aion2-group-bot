@@ -13,9 +13,10 @@ import discord
 from . import config, i18n
 from .embeds import build_rsvp_embed
 from .logic import assign
+from .redraw import PROMPT_REDRAWER
 from .utils.mentions import join_mentions
 from .utils.rsvp import YES, autofill_swaps, checkin_deadline, ranking_priorities
-from .views_common import EVENT_LOCKS, refresh_event_message
+from .views_common import EVENT_LOCKS, coalesced_refresh_event, refresh_event_message
 
 # Seat changes listed per announcement; a siege can move many at once and a
 # message is capped at 2000 characters.
@@ -65,7 +66,9 @@ def is_live(event, now: float) -> bool:
     return not event["starts_at"] or now < event["starts_at"]
 
 
-async def unconfirmed_ids(client, event, now: float) -> set[int]:
+async def unconfirmed_ids(
+    client, event, now: float, *, signups: list | None = None, rsvps: list | None = None
+) -> set[int]:
     """Signed-up members who still owe the live check-in an answer.
 
     Empty when no check-in is live, so callers can pass it straight to
@@ -74,20 +77,29 @@ async def unconfirmed_ids(client, event, now: float) -> set[int]:
     """
     if not is_live(event, now):
         return set()
-    said_yes = {
-        r["user_id"]
-        for r in await client.db.get_rsvps(event["message_id"])
-        if r["status"] == YES
-    }
-    signups = await client.db.get_signups(event["message_id"])
+    if rsvps is None:
+        rsvps = await client.db.get_rsvps(event["message_id"])
+    said_yes = {r["user_id"] for r in rsvps if r["status"] == YES}
+    if signups is None:
+        signups = await client.db.get_signups(event["message_id"])
     return {s["user_id"] for s in signups} - said_yes
 
 
-async def build_prompt_embed(client, event, lang: str, posted_at: float | None = None):
+async def build_prompt_embed(
+    client,
+    event,
+    lang: str,
+    posted_at: float | None = None,
+    *,
+    signups: list | None = None,
+    rsvps: list | None = None,
+):
     """The check-in prompt for the event as it stands in the database."""
-    signups = await client.db.get_signups(event["message_id"])
+    if signups is None:
+        signups = await client.db.get_signups(event["message_id"])
     party, waitlist = assign(event["compo"], event["size"], signups)
-    rsvps = await client.db.get_rsvps(event["message_id"])
+    if rsvps is None:
+        rsvps = await client.db.get_rsvps(event["message_id"])
     return build_rsvp_embed(
         event,
         party,
@@ -98,7 +110,14 @@ async def build_prompt_embed(client, event, lang: str, posted_at: float | None =
     )
 
 
-async def run_autofill(client, event, now: float) -> list[tuple[int, int]]:
+async def run_autofill(
+    client,
+    event,
+    now: float,
+    *,
+    signups: list | None = None,
+    rsvps: list | None = None,
+) -> list[tuple[int, int]]:
     """Moves unanswered seats to ready waitlisted members, if the time is right.
 
     Returns the `(out_user_id, in_user_id)` swaps it stored. Does nothing
@@ -109,10 +128,11 @@ async def run_autofill(client, event, now: float) -> list[tuple[int, int]]:
     if deadline is None or now < deadline or now >= event["starts_at"]:
         return []
     db = client.db
-    signups = await db.get_signups(event["message_id"])
-    responses = {
-        r["user_id"]: r["status"] for r in await db.get_rsvps(event["message_id"])
-    }
+    if signups is None:
+        signups = await db.get_signups(event["message_id"])
+    if rsvps is None:
+        rsvps = await db.get_rsvps(event["message_id"])
+    responses = {r["user_id"]: r["status"] for r in rsvps}
     swaps, ranking = autofill_swaps(event["compo"], event["size"], signups, responses)
     if swaps:
         await db.set_signup_priorities(event["message_id"], ranking_priorities(ranking))
@@ -197,25 +217,24 @@ async def refresh_prompt(client, event) -> None:
 
 
 async def sync_prompt(client, event) -> None:
-    """Best-effort redraw of the check-in after the party changed elsewhere.
-
-    Joining, leaving and admin queue changes happen on the event post; without
-    this the check-in would keep listing a party that no longer exists.
-    """
+    """Best-effort coalesced redraw of the check-in after the party changed."""
     if not event["rsvp_sent"] or not event["rsvp_prompt_id"]:
         return
-    try:
-        await refresh_prompt(client, event)
-    except discord.HTTPException:
-        pass  # prompt deleted or not editable: nothing to keep in sync
+
+    async def _do() -> None:
+        try:
+            await refresh_prompt(client, event)
+        except discord.HTTPException:
+            pass  # prompt deleted or not editable: nothing to keep in sync
+
+    await PROMPT_REDRAWER.request(event["message_id"], _do)
 
 
 async def timed_pass(client, message_id: int, now: float | None = None) -> list:
     """Runs the seat hand-over for one event from the background loop.
 
-    Returns the swaps performed. Everything Discord-side is best effort: the
-    new order is already stored, so a failed redraw or announcement is skipped
-    rather than retried.
+    Holds the event lock strictly for the atomic DB mutation + diff, never
+    across Discord HTTP calls.
     """
     now = time.time() if now is None else now
     db = client.db
@@ -223,26 +242,28 @@ async def timed_pass(client, message_id: int, now: float | None = None) -> list:
         event = await db.get_event(message_id)
         if event is None or event["status"] != "open":
             return []
-        party_before, _ = assign(
-            event["compo"], event["size"], await db.get_signups(message_id)
-        )
-        swaps = await run_autofill(client, event, now)
+        signups_before = await db.get_signups(message_id)
+        party_before, _ = assign(event["compo"], event["size"], signups_before)
+        swaps = await run_autofill(client, event, now, signups=signups_before)
         if not swaps:
             return []
-        party_after, _ = assign(
-            event["compo"], event["size"], await db.get_signups(message_id)
-        )
+        signups_after = await db.get_signups(message_id)
+        party_after, _ = assign(event["compo"], event["size"], signups_after)
         lang = await i18n.resolve_lang(db, client.get_guild(event["guild_id"]))
-        for redraw in (refresh_event_message, refresh_prompt):
-            try:
-                await redraw(client, event)
-            except discord.HTTPException:
-                pass
+        messages = change_messages(event, party_before, party_after, swaps, lang)
+
+    try:
+        await coalesced_refresh_event(client, event, refresh_fn=refresh_event_message)
+    except discord.HTTPException:
+        pass
+    try:
+        await PROMPT_REDRAWER.request(message_id, lambda: refresh_prompt(client, event))
+    except discord.HTTPException:
+        pass
+    if messages:
         try:
             channel = await rsvp_channel(client, event)
         except discord.HTTPException:
             return swaps
-        await announce(
-            channel.send, change_messages(event, party_before, party_after, swaps, lang)
-        )
-        return swaps
+        await announce(channel.send, messages)
+    return swaps

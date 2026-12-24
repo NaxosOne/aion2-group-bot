@@ -1,5 +1,10 @@
 """Bot entry point: `python -m bot.main`."""
 
+import hashlib
+import json
+import os
+from pathlib import Path
+
 import discord
 from discord import app_commands
 from discord.app_commands import Translator, locale_str
@@ -14,7 +19,7 @@ from .cogs.recruitment import ApplyButton, DecisionButton
 from .cogs.timers import TimersBoardView
 from .db import Database
 from .errors import report_error
-from .utils.app_emojis import sync_application_emojis
+from .utils.app_emojis import invalidate_guild_emoji_cache, sync_application_emojis
 from .utils.bot_profile import sync_bot_profile
 from .views import RetiredButtonsView, RSVPView, SignupView
 
@@ -41,6 +46,7 @@ class GroupBot(commands.Bot):
         intents.members = True
         super().__init__(command_prefix="!", intents=intents)
         self.db = Database(config.DB_PATH)
+        self._profile_synced = False
 
     async def setup_hook(self):
         self.tree.on_error = self.on_tree_error
@@ -78,10 +84,40 @@ class GroupBot(commands.Bot):
         await self.load_extension("bot.cogs.settings")
         await self.load_extension("bot.cogs.recruitment")
 
-        if config.GUILD_ID:
-            # Single-guild sync: the commands show up right away.
-            guild = discord.Object(id=config.GUILD_ID)
+        await self._sync_commands_if_changed()
+
+    def _command_tree_marker(self) -> Path:
+        return Path(config.DB_PATH).resolve().parent / ".command_tree_sha256"
+
+    async def _command_tree_digest(self, guild: discord.Object | None) -> str:
+        payload = await self.tree._get_all_commands(guild=guild)
+        raw = json.dumps(
+            {"guild": config.GUILD_ID, "commands": payload},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    async def _sync_commands_if_changed(self) -> None:
+        guild = discord.Object(id=config.GUILD_ID) if config.GUILD_ID else None
+        if guild is not None:
             self.tree.copy_global_to(guild=guild)
+
+        marker = self._command_tree_marker()
+        force = os.getenv("FORCE_COMMAND_SYNC", "").lower() in ("1", "true", "yes")
+        digest: str | None = None
+        if not force:
+            try:
+                digest = await self._command_tree_digest(guild)
+                if (
+                    marker.is_file()
+                    and marker.read_text(encoding="utf-8").strip() == digest
+                ):
+                    return
+            except Exception:
+                digest = None
+
+        if guild is not None:
             try:
                 await self.tree.sync(guild=guild)
             except discord.Forbidden:
@@ -98,6 +134,13 @@ class GroupBot(commands.Bot):
         else:
             await self.tree.sync()
 
+        if digest is not None:
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(digest + "\n", encoding="utf-8")
+            except OSError:
+                pass
+
     async def on_tree_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ):
@@ -112,9 +155,14 @@ class GroupBot(commands.Bot):
 
     async def on_ready(self):
         print(f"Logged in as {self.user} (id {self.user.id})")
-        changed = await sync_bot_profile(self)
-        if any(changed.values()):
-            print(f"Synced bot profile: {changed}")
+        if not self._profile_synced:
+            self._profile_synced = True
+            changed = await sync_bot_profile(self)
+            if any(changed.values()):
+                print(f"Synced bot profile: {changed}")
+
+    async def on_guild_emojis_update(self, guild, _before, _after):
+        invalidate_guild_emoji_cache(guild.id)
 
     async def close(self):
         await self.db.close()

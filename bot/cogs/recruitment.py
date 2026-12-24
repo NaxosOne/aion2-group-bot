@@ -309,6 +309,11 @@ class Recruitment(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
+        if member.bot:
+            return
+        settings = await self.bot.db.get_settings(member.guild.id)
+        if not recruitment_enabled(settings):
+            return
         app = await self.bot.db.get_pending_application(member.guild.id, member.id)
         if app is None:
             return

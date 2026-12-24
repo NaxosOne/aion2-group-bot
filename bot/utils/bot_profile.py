@@ -15,6 +15,7 @@ fields that actually need updating:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from pathlib import Path
@@ -75,9 +76,13 @@ async def sync_bot_profile(
     avatar_bytes: bytes | None = None
     avatar_digest: str | None = None
     if avatar_path.is_file():
-        data = avatar_path.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        if _read_marker(marker) != digest:
+
+        def _load_and_hash() -> tuple[bytes, str, str | None]:
+            raw = avatar_path.read_bytes()
+            return raw, hashlib.sha256(raw).hexdigest(), _read_marker(marker)
+
+        data, digest, prev = await asyncio.to_thread(_load_and_hash)
+        if prev != digest:
             avatar_bytes = data
             avatar_digest = digest
 

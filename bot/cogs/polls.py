@@ -12,11 +12,13 @@ from datetime import datetime, timedelta
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 from .. import config, i18n, theme
 from ..branding import brand
 from ..errors import ViewErrorMixin, resilient_tick
+from ..redraw import POLL_REDRAWER
+from ..scheduler import EventDrivenLoop
 from ..utils.availability import availability_ranking
 from ..utils.permissions import member_is_moderator
 from ..utils.text import truncate_field
@@ -31,8 +33,11 @@ DAYS_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 # ----- /vote -----
 
 
-def build_poll_embed(poll, votes: list, lang: str = "en") -> discord.Embed:
-    options = json.loads(poll["options"])
+def build_poll_embed(
+    poll, votes: list, lang: str = "en", *, options: list[str] | None = None
+) -> discord.Embed:
+    if options is None:
+        options = json.loads(poll["options"])
     by_choice: dict[int, list] = {i: [] for i in range(len(options))}
     for v in votes:
         if v["choice"] in by_choice:
@@ -148,11 +153,25 @@ class VoteView(ViewErrorMixin, discord.ui.View):
                 i18n.t("poll.closed", lang), ephemeral=True
             )
             return
-        if choice >= len(json.loads(poll["options"])):
+        options = json.loads(poll["options"])
+        if choice >= len(options):
             return  # button for an option that doesn't exist (shouldn't happen)
         await db.set_vote(poll["message_id"], interaction.user.id, choice)
-        embed = build_poll_embed(poll, await db.get_votes(poll["message_id"]), lang)
-        await interaction.response.edit_message(embed=embed)
+        msg_id = poll["message_id"]
+
+        async def _redraw() -> None:
+            embed = build_poll_embed(
+                poll, await db.get_votes(msg_id), lang, options=options
+            )
+            is_done = getattr(interaction.response, "is_done", None)
+            if callable(is_done) and is_done():
+                await interaction.edit_original_response(embed=embed)
+            else:
+                await interaction.response.edit_message(embed=embed)
+
+        if POLL_REDRAWER.is_busy(("poll", msg_id)):
+            await interaction.response.defer()
+        await POLL_REDRAWER.request(("poll", msg_id), _redraw)
 
 
 # ----- /availability -----
@@ -225,10 +244,21 @@ class AvailabilityView(ViewErrorMixin, discord.ui.View):
                 )
                 return
             await db.toggle_availability(board["message_id"], interaction.user.id, day)
-            embed = build_availability_embed(
-                board, await db.get_availability_marks(board["message_id"]), lang
-            )
-            await interaction.response.edit_message(embed=embed)
+            msg_id = board["message_id"]
+
+            async def _redraw() -> None:
+                embed = build_availability_embed(
+                    board, await db.get_availability_marks(msg_id), lang
+                )
+                is_done = getattr(interaction.response, "is_done", None)
+                if callable(is_done) and is_done():
+                    await interaction.edit_original_response(embed=embed)
+                else:
+                    await interaction.response.edit_message(embed=embed)
+
+            if POLL_REDRAWER.is_busy(("dispo", msg_id)):
+                await interaction.response.defer()
+            await POLL_REDRAWER.request(("dispo", msg_id), _redraw)
 
         return callback
 
@@ -242,10 +272,21 @@ class AvailabilityView(ViewErrorMixin, discord.ui.View):
             )
             return
         await db.clear_availability(board["message_id"], interaction.user.id)
-        embed = build_availability_embed(
-            board, await db.get_availability_marks(board["message_id"]), lang
-        )
-        await interaction.response.edit_message(embed=embed)
+        msg_id = board["message_id"]
+
+        async def _redraw() -> None:
+            embed = build_availability_embed(
+                board, await db.get_availability_marks(msg_id), lang
+            )
+            is_done = getattr(interaction.response, "is_done", None)
+            if callable(is_done) and is_done():
+                await interaction.edit_original_response(embed=embed)
+            else:
+                await interaction.response.edit_message(embed=embed)
+
+        if POLL_REDRAWER.is_busy(("dispo", msg_id)):
+            await interaction.response.defer()
+        await POLL_REDRAWER.request(("dispo", msg_id), _redraw)
 
 
 # ----- The cog -----
@@ -263,12 +304,40 @@ class Polls(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._scheduler = EventDrivenLoop(
+            bot,
+            "weekly_availability",
+            self.weekly_loop,
+            self._next_weekly_wakeup,
+            max_sleep=3600.0,
+        )
+
+    @staticmethod
+    def _next_weekly_wakeup(_now: float) -> float:
+        tz = config.TIMEZONE
+        now = datetime.now(tz)
+        monday = now.date() - timedelta(days=now.weekday())
+        post_day = monday + timedelta(days=config.AVAILABILITY_DAY)
+        post_time = datetime(
+            post_day.year,
+            post_day.month,
+            post_day.day,
+            config.AVAILABILITY_HOUR,
+            tzinfo=tz,
+        )
+        if now >= post_time:
+            post_time += timedelta(days=7)
+        return post_time.timestamp()
 
     async def cog_load(self):
-        self.weekly_loop.start()
+        if hasattr(self.bot.db, "add_schedule_change_listener"):
+            self.bot.db.add_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.start()
 
     async def cog_unload(self):
-        self.weekly_loop.cancel()
+        if hasattr(self.bot.db, "remove_schedule_change_listener"):
+            self.bot.db.remove_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.cancel()
 
     @app_commands.command(name="vote", description="Start a quick poll with buttons")
     @app_commands.describe(
@@ -387,7 +456,6 @@ class Polls(commands.Cog):
                 i18n.t("availability.weekly_off", lang), ephemeral=True
             )
 
-    @tasks.loop(minutes=10)
     @resilient_tick
     async def weekly_loop(self):
         """Posts the weekly board in the guilds that enabled it."""
@@ -427,10 +495,6 @@ class Polls(commands.Cog):
                 )
             except discord.HTTPException:
                 pass  # channel deleted or permissions revoked
-
-    @weekly_loop.before_loop
-    async def _wait_ready(self):
-        await self.bot.wait_until_ready()
 
 
 async def setup(bot: commands.Bot):

@@ -17,7 +17,12 @@ from .utils.mentions import ping_permitted
 from .utils.permissions import member_is_moderator
 from .utils.threads import event_thread_name
 from .utils.time_parse import ParseError, parse_when_or_date
-from .views_common import EVENT_LOCKS, deliver_event_post, refresh_event_message
+from .views_common import (
+    EVENT_LOCKS,
+    deliver_event_post,
+    forget_event_state,
+    refresh_event_message,
+)
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +81,7 @@ async def post_event(
         guild=guild,
     )
     try:
-        await client.db.create_event(message_id=message.id, **event)
+        await client.db.create_event(message_id=message.id, is_card=1, **event)
     except Exception:
         # The message (with live buttons) exists but has no backing row; delete
         # it so players don't click a dead event.
@@ -169,7 +174,7 @@ async def repost_event(client, event) -> "Reposted | None":
     # still wrote under the old id. Taking the lock again waits those out.
     async with EVENT_LOCKS[old_id]:
         await db.adopt_stragglers(old_id, message.id)
-    EVENT_LOCKS.pop(old_id, None)
+    forget_event_state(old_id)
 
     moved = await db.get_event(message.id)
     if moved is not None:

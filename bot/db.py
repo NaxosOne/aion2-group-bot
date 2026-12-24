@@ -3,20 +3,32 @@
 Each event is keyed by the ID of the Discord message that displays it, so
 the buttons can find their event again even after a restart.
 
+Hot read-mostly tables (`guild_settings`, `event_types`, `open_event_ids`,
+`timer_boards`, `boss_timers`) and active events/signups/RSVPs/profiles use a
+strict write-through in-memory cache backed by WAL-mode SQLite with targeted
+secondary and partial indexes. Every write commits durably to SQLite and
+updates RAM atomically; external raw SQL writes through `self.conn` (such as
+in tests) invalidate caches automatically.
+
 Note: a few table/column names are in French (dispos, dispo_marks,
 dispo_channel_id...) — they are kept as-is for compatibility with databases
 created by earlier versions.
 """
 
+from __future__ import annotations
+
 import os
 import time
-
-import aiosqlite
+from collections.abc import Callable
 
 from .db_boards import BoardsMixin
+from .db_conn import FastConnection, LRUCache
 from .db_event_types import EVENT_TYPES_SCHEMA, EventTypesMixin
 from .db_profiles import ProfilesMixin
 from .db_timers import TIMERS_SCHEMA, TimersMixin
+
+_DISCORD_EPOCH_MS = 1420070400000
+_MAX_SQLITE_INT = (1 << 62) - 1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -38,7 +50,8 @@ CREATE TABLE IF NOT EXISTS events (
     voice_created INTEGER NOT NULL DEFAULT 0,      -- temp voice channel claimed
     voice_channel_id INTEGER,                      -- its channel, NULL once cleaned up
     groups        INTEGER NOT NULL DEFAULT 1,      -- display groups; 1 = single party
-    emoji         TEXT                             -- the event type's emoji when posted
+    emoji         TEXT,                            -- the event type's emoji when posted
+    is_card       INTEGER                          -- 1=v2 card, 0=embed, NULL=unknown
 );
 
 CREATE TABLE IF NOT EXISTS signups (
@@ -184,27 +197,162 @@ CREATE TABLE IF NOT EXISTS applications (
 );
 """
 
+# Targeted secondary and partial indexes eliminating full table scans and
+# temporary B-tree sorts across all hot queries and background checks.
+INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_events_guild_status_start
+    ON events(guild_id, status, starts_at);
+CREATE INDEX IF NOT EXISTS idx_events_open_start
+    ON events(starts_at) WHERE status = 'open' AND starts_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_open_rsvp
+    ON events(rsvp_sent, starts_at) WHERE status = 'open' AND starts_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_open_voice
+    ON events(voice_created, starts_at) WHERE status = 'open' AND starts_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_voice_channel
+    ON events(voice_channel_id) WHERE voice_channel_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_rsvp_prompt
+    ON events(rsvp_prompt_id) WHERE rsvp_prompt_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_starts_at
+    ON events(starts_at) WHERE starts_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_closed_msg
+    ON events(message_id) WHERE status != 'open';
+CREATE INDEX IF NOT EXISTS idx_signups_msg_joined
+    ON signups(message_id, joined_at);
+CREATE INDEX IF NOT EXISTS idx_signups_user_msg
+    ON signups(user_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_profiles_guild_user_order
+    ON profiles(guild_id, user_id, is_main DESC, char_class, char_name);
+CREATE INDEX IF NOT EXISTS idx_profiles_guild_main
+    ON profiles(guild_id, user_id) WHERE is_main = 1;
+CREATE INDEX IF NOT EXISTS idx_absences_guild_ends
+    ON absences(guild_id, ends_on, starts_on);
+CREATE INDEX IF NOT EXISTS idx_absences_guild_user_ends
+    ON absences(guild_id, user_id, ends_on);
+CREATE INDEX IF NOT EXISTS idx_recurrences_active_next
+    ON recurrences(next_at) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS idx_recurrences_guild_active
+    ON recurrences(guild_id, next_at) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS idx_applications_pending
+    ON applications(guild_id, user_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_lfg_expires
+    ON lfg_entries(expires_at);
+CREATE INDEX IF NOT EXISTS idx_lfg_guild_expires
+    ON lfg_entries(guild_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_avail_expires
+    ON available_now(expires_at);
+CREATE INDEX IF NOT EXISTS idx_avail_guild_expires
+    ON available_now(guild_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_timer_pings_delete_at
+    ON timer_pings(delete_at);
+CREATE INDEX IF NOT EXISTS idx_polls_guild
+    ON polls(guild_id);
+CREATE INDEX IF NOT EXISTS idx_poll_votes_user
+    ON poll_votes(user_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_dispos_guild
+    ON dispos(guild_id);
+CREATE INDEX IF NOT EXISTS idx_dispo_marks_user
+    ON dispo_marks(user_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_rsvp_user
+    ON rsvp(user_id, message_id);
+"""
+
+_MISSING = object()
+
 
 class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
     def __init__(self, path: str):
         self.path = path
-        self.conn: aiosqlite.Connection | None = None
+        self.conn: FastConnection | None = None
+        # Bounded write-through caches (rebuilt cleanly from SQLite on restart).
+        self._settings_cache: LRUCache[int, dict | None] = LRUCache(2048)
+        self._event_types_cache: LRUCache[int, list[dict]] = LRUCache(2048)
+        self._events_cache: LRUCache[int, dict | None] = LRUCache(2048)
+        self._rsvp_prompt_map: LRUCache[int, int] = LRUCache(2048)
+        self._signups_cache: LRUCache[int, list[dict]] = LRUCache(1024)
+        self._rsvp_cache: LRUCache[int, list[dict]] = LRUCache(1024)
+        self._profiles_cache: LRUCache[tuple[int, int], list[dict]] = LRUCache(4096)
+        self._main_class_cache: LRUCache[tuple[int, int], str | None] = LRUCache(8192)
+        self._timer_boards_cache: LRUCache[int, dict | None] = LRUCache(2048)
+        self._boss_timers_cache: LRUCache[int, dict[str, dict]] = LRUCache(2048)
+        self._open_event_ids: set[int] | None = None
+        # Optional listeners notified on mutations (dashboard dirty-tracking
+        # and the unified event-driven scheduler).
+        self._guild_change_listeners: list[Callable[[int], None]] = []
+        self._schedule_change_listeners: list[Callable[[], None]] = []
+
+    def add_guild_change_listener(self, cb: Callable[[int], None]) -> None:
+        if cb not in self._guild_change_listeners:
+            self._guild_change_listeners.append(cb)
+
+    def remove_guild_change_listener(self, cb: Callable[[int], None]) -> None:
+        if cb in self._guild_change_listeners:
+            self._guild_change_listeners.remove(cb)
+
+    def add_schedule_change_listener(self, cb: Callable[[], None]) -> None:
+        if cb not in self._schedule_change_listeners:
+            self._schedule_change_listeners.append(cb)
+
+    def remove_schedule_change_listener(self, cb: Callable[[], None]) -> None:
+        if cb in self._schedule_change_listeners:
+            self._schedule_change_listeners.remove(cb)
+
+    def _notify_guild(self, guild_id: int | None) -> None:
+        if guild_id is None:
+            return
+        for cb in self._guild_change_listeners:
+            cb(guild_id)
+
+    def _notify_schedule(self) -> None:
+        for cb in self._schedule_change_listeners:
+            cb()
+
+    def _clear_caches(self) -> None:
+        """Drops all in-memory read caches (called on raw `db.conn` writes)."""
+        self._settings_cache.clear()
+        self._event_types_cache.clear()
+        self._events_cache.clear()
+        self._rsvp_prompt_map.clear()
+        self._signups_cache.clear()
+        self._rsvp_cache.clear()
+        self._profiles_cache.clear()
+        self._main_class_cache.clear()
+        self._timer_boards_cache.clear()
+        self._boss_timers_cache.clear()
+        self._open_event_ids = None
+
+    def _load_open_event_ids(self) -> set[int]:
+        cur = self.conn.sync_execute(
+            "SELECT message_id FROM events WHERE status = 'open'"
+        )
+        ids = {row[0] for row in cur.fetchall()}
+        cur.close()
+        self._open_event_ids = ids
+        return ids
+
+    def is_open_event_cached(self, message_id: int) -> bool:
+        """O(1) check whether `message_id` is currently an open event."""
+        ids = self._open_event_ids
+        if ids is None:
+            ids = self._load_open_event_ids()
+        return message_id in ids
 
     async def connect(self) -> None:
         directory = os.path.dirname(self.path)
         if directory:
             os.makedirs(directory, exist_ok=True)
-        self.conn = await aiosqlite.connect(self.path)
-        self.conn.row_factory = aiosqlite.Row
-        await self._retire_slot_profiles()
-        await self.conn.executescript(SCHEMA)
-        await self.conn.executescript(EVENT_TYPES_SCHEMA)
-        await self.conn.executescript(TIMERS_SCHEMA)
-        await self._add_missing_columns()
-        await self._import_slot_profiles()
-        await self.conn.commit()
+        self.conn = FastConnection(self.path, on_external_write=self._clear_caches)
+        self._retire_slot_profiles()
+        self.conn.sync_executescript(SCHEMA)
+        self.conn.sync_executescript(EVENT_TYPES_SCHEMA)
+        self.conn.sync_executescript(TIMERS_SCHEMA)
+        self._add_missing_columns()
+        self._import_slot_profiles()
+        self.conn.sync_executescript(INDEXES_SQL)
+        self.conn.sync_commit()
+        self._clear_caches()
+        self._load_open_event_ids()
 
-    async def _add_missing_columns(self) -> None:
+    def _add_missing_columns(self) -> None:
         """Brings a database created by an earlier version up to date.
 
         CREATE TABLE IF NOT EXISTS leaves existing tables untouched, so
@@ -238,6 +386,7 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
                 "voice_channel_id": "INTEGER",
                 "groups": "INTEGER NOT NULL DEFAULT 1",
                 "emoji": "TEXT",  # the event type's emoji when posted
+                "is_card": "INTEGER",  # 1=v2 card, 0=legacy embed, NULL=unknown
             },
             "recurrences": {
                 "groups": "INTEGER NOT NULL DEFAULT 1",  # siege split, threaded
@@ -248,11 +397,12 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
             },
         }
         for table, columns in added.items():
-            async with self.conn.execute(f"PRAGMA table_info({table})") as cur:
-                existing = {row["name"] for row in await cur.fetchall()}
+            cur = self.conn.sync_execute(f"PRAGMA table_info({table})")
+            existing = {row["name"] for row in cur.fetchall()}
+            cur.close()
             for name, kind in columns.items():
                 if name not in existing:
-                    await self.conn.execute(
+                    self.conn.sync_execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {kind}"
                     )
                     if (table, name) == ("event_types", "class_check"):
@@ -260,51 +410,41 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
                         # already have start with the check off, like the
                         # default Raid type does for a new server. Admins
                         # change it afterwards with /eventtypes add.
-                        await self.conn.execute(
+                        self.conn.sync_execute(
                             """UPDATE event_types SET class_check = 0
                                WHERE name LIKE '%raid%'"""
                         )
 
-    async def _retire_slot_profiles(self) -> None:
-        """Step 1 of the main/alt -> many-characters migration.
-
-        Older databases key `profiles` on a 'main'/'alt' slot, which caps a
-        member at two characters. Move that table aside so the schema above
-        can create the new one; `_import_slot_profiles` refills it.
-        """
-        async with self.conn.execute("PRAGMA table_info(profiles)") as cur:
-            columns = {row["name"] for row in await cur.fetchall()}
+    def _retire_slot_profiles(self) -> None:
+        """Step 1 of the main/alt -> many-characters migration."""
+        cur = self.conn.sync_execute("PRAGMA table_info(profiles)")
+        columns = {row["name"] for row in cur.fetchall()}
+        cur.close()
         if "slot" in columns:  # empty on a fresh database: nothing to migrate
-            await self.conn.execute("ALTER TABLE profiles RENAME TO profiles_slots")
+            self.conn.sync_execute("ALTER TABLE profiles RENAME TO profiles_slots")
 
-    async def _import_slot_profiles(self) -> None:
-        """Step 2: copy the retired rows into the new table, then drop it.
-
-        Mains are copied first so that if a member somehow gave their main and
-        their alt the same name, the main is the one that survives the
-        (guild_id, user_id, char_name) uniqueness constraint.
-        """
-        async with self.conn.execute(
+    def _import_slot_profiles(self) -> None:
+        """Step 2: copy the retired rows into the new table, then drop it."""
+        cur = self.conn.sync_execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
             ("profiles_slots",),
-        ) as cur:
-            if await cur.fetchone() is None:
-                return
-        await self.conn.execute(
+        )
+        exists = cur.fetchone() is not None
+        cur.close()
+        if not exists:
+            return
+        self.conn.sync_execute(
             """INSERT OR IGNORE INTO profiles
                    (guild_id, user_id, char_name, char_class, role, is_main)
                SELECT guild_id, user_id, char_name, char_class, role, slot = 'main'
                FROM profiles_slots ORDER BY slot DESC"""
         )
-        # A member who only ever registered an alt now has no main at all;
-        # seat their oldest character so the roster and party lists still
-        # have a class to show for them.
-        await self.conn.execute(
+        self.conn.sync_execute(
             """UPDATE profiles SET is_main = 1 WHERE id IN (
                    SELECT MIN(id) FROM profiles
                    GROUP BY guild_id, user_id HAVING MAX(is_main) = 0)"""
         )
-        await self.conn.execute("DROP TABLE profiles_slots")
+        self.conn.sync_execute("DROP TABLE profiles_slots")
 
     async def close(self) -> None:
         if self.conn:
@@ -312,20 +452,64 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
 
     # ----- Events -----
 
+    def _fetch_event_dict(self, message_id: int) -> dict | None:
+        cur = self.conn.sync_execute(
+            "SELECT * FROM events WHERE message_id = ?", (message_id,)
+        )
+        row = cur.fetchone()
+        cur.close()
+        result = dict(row) if row is not None else None
+        self._events_cache[message_id] = result
+        if result is not None and result.get("rsvp_prompt_id"):
+            self._rsvp_prompt_map[result["rsvp_prompt_id"]] = message_id
+        return result
+
+    def _event_guild_id(self, message_id: int) -> int | None:
+        cached = self._events_cache.get(message_id, _MISSING)
+        if cached is not _MISSING:
+            return cached["guild_id"] if cached is not None else None
+        row = self._fetch_event_dict(message_id)
+        return row["guild_id"] if row is not None else None
+
     async def create_event(self, **fields) -> None:
         columns = ", ".join(fields)
         placeholders = ", ".join("?" for _ in fields)
-        await self.conn.execute(
+        self.conn.sync_execute(
             f"INSERT INTO events ({columns}) VALUES ({placeholders})",
             tuple(fields.values()),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        mid = fields["message_id"]
+        self._events_cache.pop(mid, None)
+        self._signups_cache[mid] = []
+        self._rsvp_cache[mid] = []
+        status = fields.get("status", "open")
+        if self._open_event_ids is not None:
+            if status == "open":
+                self._open_event_ids.add(mid)
+            else:
+                self._open_event_ids.discard(mid)
+        self._notify_guild(fields.get("guild_id"))
+        self._notify_schedule()
 
     async def get_event(self, message_id: int):
-        async with self.conn.execute(
-            "SELECT * FROM events WHERE message_id = ?", (message_id,)
-        ) as cur:
-            return await cur.fetchone()
+        cached = self._events_cache.get(message_id, _MISSING)
+        if cached is not _MISSING:
+            return cached
+        return self._fetch_event_dict(message_id)
+
+    async def set_event_is_card(self, message_id: int, is_card: bool) -> None:
+        """Persists whether an event post uses Components v2 (`is_card = 1`) or
+        a legacy embed (`is_card = 0`), avoiding extra `fetch_message` calls."""
+        val = 1 if is_card else 0
+        self.conn.sync_execute(
+            "UPDATE events SET is_card = ? WHERE message_id = ?",
+            (val, message_id),
+        )
+        self.conn.sync_commit()
+        cached = self._events_cache.get(message_id, _MISSING)
+        if cached is not _MISSING and cached is not None:
+            cached["is_card"] = val
 
     async def update_event_details(
         self,
@@ -336,88 +520,120 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
         description: str | None,
         rearm_notifications: bool = False,
     ) -> None:
-        """Edits a posted event's text fields (title, schedule, description).
-
-        When the schedule moved to a future time the caller sets
-        `rearm_notifications`, which clears the reminder / RSVP "sent" flags so
-        the loop fires them again against the new time.
-        """
+        """Edits a posted event's text fields (title, schedule, description)."""
+        gid = self._event_guild_id(message_id)
         if rearm_notifications:
-            await self.conn.execute(
+            self.conn.sync_execute(
                 """UPDATE events
                    SET title = ?, starts_at = ?, description = ?,
                        reminder_sent = 0, rsvp_sent = 0
                    WHERE message_id = ?""",
                 (title, starts_at, description, message_id),
             )
-            # Answers were for the old time: the new check-in starts clean.
-            await self.conn.execute(
+            self.conn.sync_execute(
                 "DELETE FROM rsvp WHERE message_id = ?", (message_id,)
             )
+            self._rsvp_cache[message_id] = []
         else:
-            await self.conn.execute(
+            self.conn.sync_execute(
                 """UPDATE events SET title = ?, starts_at = ?, description = ?
                    WHERE message_id = ?""",
                 (title, starts_at, description, message_id),
             )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        self._events_cache.pop(message_id, None)
+        self._notify_guild(gid)
+        self._notify_schedule()
 
     async def set_status(self, message_id: int, status: str) -> None:
-        await self.conn.execute(
+        gid = self._event_guild_id(message_id)
+        self.conn.sync_execute(
             "UPDATE events SET status = ? WHERE message_id = ?", (status, message_id)
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        cached = self._events_cache.get(message_id, _MISSING)
+        if cached is not _MISSING and cached is not None:
+            cached["status"] = status
+        if self._open_event_ids is not None:
+            if status == "open":
+                self._open_event_ids.add(message_id)
+            else:
+                self._open_event_ids.discard(message_id)
+        self._notify_guild(gid)
+        self._notify_schedule()
 
     async def get_open_events(self, guild_id: int):
         """Every still-open event of the guild, for redeploying their messages."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM events WHERE guild_id = ? AND status = 'open'",
             (guild_id,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        for r in rows:
+            self._events_cache[r["message_id"]] = r
+        return rows
 
     async def events_to_clean(self, now_ts: int, grace_s: int):
         """Events whose channel message should be removed: over by grace_s.
 
         A scheduled event is judged by starts_at; an already closed event is
-        judged by its own age, read from the message's snowflake. Open events
-        without a start time stay alive indefinitely as standing rosters until
-        an officer completes or cancels them.
+        judged by its own age, read from the message's snowflake. Rewritten as
+        a `UNION ALL` over indexed ranges so SQLite never scans the whole table.
         """
         cutoff = now_ts - grace_s
-        async with self.conn.execute(
+        ms_cutoff = cutoff * 1000 - _DISCORD_EPOCH_MS
+        if ms_cutoff <= 0:
+            msg_cutoff = 0
+        elif ms_cutoff >= (_MAX_SQLITE_INT >> 22):
+            msg_cutoff = _MAX_SQLITE_INT
+        else:
+            msg_cutoff = ms_cutoff << 22
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
-               WHERE (starts_at IS NOT NULL AND starts_at < ?)
-                  OR (status != 'open'
-                      AND ((message_id >> 22) + 1420070400000) / 1000 < ?)""",
-            (cutoff, cutoff),
-        ) as cur:
-            return await cur.fetchall()
+               WHERE starts_at IS NOT NULL AND starts_at < ?
+               UNION ALL
+               SELECT * FROM events
+               WHERE status != 'open'
+                 AND message_id < ?
+                 AND (starts_at IS NULL OR starts_at >= ?)""",
+            (cutoff, msg_cutoff, cutoff),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     async def delete_event(self, message_id: int) -> None:
         """Removes an event and its sign-ups / RSVP responses, once its channel
         message has been (or is being) cleaned up."""
-        await self.conn.execute(
+        gid = self._event_guild_id(message_id)
+        cached = self._events_cache.get(message_id, _MISSING)
+        if (
+            cached is not _MISSING
+            and cached is not None
+            and cached.get("rsvp_prompt_id")
+        ):
+            self._rsvp_prompt_map.pop(cached["rsvp_prompt_id"], None)
+        self.conn.sync_execute(
             "DELETE FROM signups WHERE message_id = ?", (message_id,)
         )
-        await self.conn.execute("DELETE FROM rsvp WHERE message_id = ?", (message_id,))
-        await self.conn.execute(
-            "DELETE FROM events WHERE message_id = ?", (message_id,)
-        )
-        await self.conn.commit()
+        self.conn.sync_execute("DELETE FROM rsvp WHERE message_id = ?", (message_id,))
+        self.conn.sync_execute("DELETE FROM events WHERE message_id = ?", (message_id,))
+        self.conn.sync_commit()
+        self._events_cache.pop(message_id, None)
+        self._signups_cache.pop(message_id, None)
+        self._rsvp_cache.pop(message_id, None)
+        if self._open_event_ids is not None:
+            self._open_event_ids.discard(message_id)
+        self._notify_guild(gid)
+        self._notify_schedule()
 
     async def rekey_event(self, old_message_id: int, new_message_id: int) -> None:
-        """Moves an event, its sign-ups and its check-in answers to a new message.
-
-        An event is keyed by its Discord message, so reposting it (the old
-        message cannot be edited into the current layout) means re-keying every
-        row that names it. The three tables move in one script, which runs as a
-        single step on the database thread: no other coroutine can see or
-        commit a half-moved event, and a failure leaves it on its old message.
-        """
+        """Moves an event, its sign-ups and its check-in answers to a new message."""
         old, new = int(old_message_id), int(new_message_id)
+        gid = self._event_guild_id(old)
         try:
-            await self.conn.executescript(
+            self.conn.sync_executescript(
                 f"""BEGIN IMMEDIATE;
                     UPDATE events  SET message_id = {new} WHERE message_id = {old};
                     UPDATE signups SET message_id = {new} WHERE message_id = {old};
@@ -425,19 +641,30 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
                     COMMIT;"""
             )
         except Exception:
-            await self.conn.rollback()
+            self.conn.sync_rollback()
             raise
+        old_ev = self._events_cache.pop(old, _MISSING)
+        self._events_cache.pop(new, None)
+        self._signups_cache.pop(old, None)
+        self._signups_cache.pop(new, None)
+        self._rsvp_cache.pop(old, None)
+        self._rsvp_cache.pop(new, None)
+        if (
+            old_ev is not _MISSING
+            and old_ev is not None
+            and old_ev.get("rsvp_prompt_id")
+        ):
+            self._rsvp_prompt_map[old_ev["rsvp_prompt_id"]] = new
+        if self._open_event_ids is not None and old in self._open_event_ids:
+            self._open_event_ids.discard(old)
+            self._open_event_ids.add(new)
+        self._notify_guild(gid)
 
     async def adopt_stragglers(self, old_message_id: int, new_message_id: int) -> None:
-        """Carries over rows written under an event's old message after it moved.
-
-        A click already in flight when the event was re-keyed still writes with
-        the id it started with. Those rows follow the event; one that would
-        duplicate a row already on the new message is dropped instead.
-        """
+        """Carries over rows written under an event's old message after it moved."""
         old, new = int(old_message_id), int(new_message_id)
         try:
-            await self.conn.executescript(
+            self.conn.sync_executescript(
                 f"""BEGIN IMMEDIATE;
                     UPDATE OR IGNORE signups SET message_id = {new}
                         WHERE message_id = {old};
@@ -448,17 +675,16 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
                     COMMIT;"""
             )
         except Exception:
-            await self.conn.rollback()
+            self.conn.sync_rollback()
             raise
+        self._signups_cache.pop(old, None)
+        self._signups_cache.pop(new, None)
+        self._rsvp_cache.pop(old, None)
+        self._rsvp_cache.pop(new, None)
 
-    async def get_panel(self, guild_id: int) -> "tuple[int, int] | None":
+    async def get_panel(self, guild_id: int) -> tuple[int, int] | None:
         """The (channel_id, message_id) of the guild's panel, or None if unset."""
-        async with self.conn.execute(
-            "SELECT panel_channel_id, panel_message_id FROM guild_settings "
-            "WHERE guild_id = ?",
-            (guild_id,),
-        ) as cur:
-            row = await cur.fetchone()
+        row = await self.get_settings(guild_id)
         if row is None or row["panel_channel_id"] is None:
             return None
         return row["panel_channel_id"], row["panel_message_id"]
@@ -467,7 +693,7 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
         self, guild_id: int, channel_id: int | None, message_id: int | None
     ) -> None:
         """Remembers where the quick-actions panel lives so /panel can edit it."""
-        await self.conn.execute(
+        self.conn.sync_execute(
             """INSERT INTO guild_settings
                    (guild_id, panel_channel_id, panel_message_id)
                VALUES (?, ?, ?)
@@ -476,158 +702,202 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
                    panel_message_id = excluded.panel_message_id""",
             (guild_id, channel_id, message_id),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        self._settings_cache.pop(guild_id, None)
 
     async def upcoming_events(self, guild_id: int, now_ts: int):
         """Open events of the guild: unscheduled, or not started yet."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
                WHERE guild_id = ? AND status = 'open'
                  AND (starts_at IS NULL OR starts_at >= ?)
                ORDER BY starts_at IS NULL, starts_at""",
             (guild_id, now_ts),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        for r in rows:
+            self._events_cache[r["message_id"]] = r
+        return rows
 
     async def next_upcoming_event(self, now_ts: int):
         """The next scheduled event across all guilds (for the bot status)."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
                WHERE status = 'open' AND starts_at IS NOT NULL AND starts_at >= ?
                ORDER BY starts_at LIMIT 1""",
             (now_ts,),
-        ) as cur:
-            return await cur.fetchone()
+        )
+        row = cur.fetchone()
+        cur.close()
+        return dict(row) if row is not None else None
 
     async def events_to_remind(self, now_ts: int, window_s: int):
         """Open events whose reminder is due (start within window_s seconds)."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
                WHERE status = 'open' AND reminder_sent = 0
                  AND starts_at IS NOT NULL AND starts_at <= ?""",
             (now_ts + window_s,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     async def mark_reminded(self, message_id: int) -> bool:
-        """Atomically claims the reminder for a still-open event.
-
-        Returns True only if this call is the one that claimed it (the event was
-        open and not yet reminded). A cancelled/completed event — or one already
-        claimed — returns False, so the loop skips it rather than pinging the
-        party for an event that was cancelled between the due-query and the send.
-        """
-        cur = await self.conn.execute(
+        """Atomically claims the reminder for a still-open event."""
+        cur = self.conn.sync_execute(
             "UPDATE events SET reminder_sent = 1 "
             "WHERE message_id = ? AND status = 'open' AND reminder_sent = 0",
             (message_id,),
         )
-        await self.conn.commit()
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+        cur.close()
+        self.conn.sync_commit()
+        if changed:
+            cached = self._events_cache.get(message_id, _MISSING)
+            if cached is not _MISSING and cached is not None:
+                cached["reminder_sent"] = 1
+        return changed
 
     # ----- Temporary voice channels -----
 
     async def events_due_for_voice(self, now_ts: int, lead_s: int, grace_s: int):
-        """Open scheduled events whose temp voice channel should be created now.
-
-        Within the lead window before the start, not yet claimed, and not so far
-        past the start that they are certainly over.
-        """
-        async with self.conn.execute(
+        """Open scheduled events whose temp voice channel should be created now."""
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
                WHERE status = 'open' AND starts_at IS NOT NULL
                  AND voice_created = 0
                  AND starts_at <= ? AND starts_at > ?""",
             (now_ts + lead_s, now_ts - grace_s),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     async def mark_voice_created(self, message_id: int) -> bool:
         """Atomically claims the voice-channel creation for an open event."""
-        cur = await self.conn.execute(
+        cur = self.conn.sync_execute(
             "UPDATE events SET voice_created = 1 "
             "WHERE message_id = ? AND status = 'open' AND voice_created = 0",
             (message_id,),
         )
-        await self.conn.commit()
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+        cur.close()
+        self.conn.sync_commit()
+        if changed:
+            cached = self._events_cache.get(message_id, _MISSING)
+            if cached is not _MISSING and cached is not None:
+                cached["voice_created"] = 1
+        return changed
 
     async def set_voice_channel(self, message_id: int, channel_id: int) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             "UPDATE events SET voice_channel_id = ? WHERE message_id = ?",
             (channel_id, message_id),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        cached = self._events_cache.get(message_id, _MISSING)
+        if cached is not _MISSING and cached is not None:
+            cached["voice_channel_id"] = channel_id
+        self._notify_schedule()
 
     async def clear_voice_channel(self, message_id: int) -> None:
         """Forgets the channel (kept voice_created = 1 so it isn't recreated)."""
-        await self.conn.execute(
+        self.conn.sync_execute(
             "UPDATE events SET voice_channel_id = NULL WHERE message_id = ?",
             (message_id,),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        cached = self._events_cache.get(message_id, _MISSING)
+        if cached is not _MISSING and cached is not None:
+            cached["voice_channel_id"] = None
 
     async def events_with_stale_voice(self, now_ts: int, grace_s: int):
         """Events whose temp voice channel should be cleaned up."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
                WHERE voice_channel_id IS NOT NULL
                  AND (status IN ('done', 'cancelled') OR starts_at < ?)""",
             (now_ts - grace_s,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     # ----- Recurring events -----
 
     async def create_recurrence(self, **fields) -> int:
         columns = ", ".join(fields)
         placeholders = ", ".join("?" for _ in fields)
-        cur = await self.conn.execute(
+        cur = self.conn.sync_execute(
             f"INSERT INTO recurrences ({columns}) VALUES ({placeholders})",
             tuple(fields.values()),
         )
-        await self.conn.commit()
-        return cur.lastrowid
+        rec_id = cur.lastrowid
+        cur.close()
+        self.conn.sync_commit()
+        self._notify_guild(fields.get("guild_id"))
+        self._notify_schedule()
+        return rec_id
 
     async def recurrences_due(self, now_ts: int, lead_s: int):
         """Active recurrences whose next occurrence is within the lead window."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM recurrences WHERE active = 1 AND next_at <= ?",
             (now_ts + lead_s,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     async def advance_recurrence(
         self, recurrence_id: int, old_next_at: int, new_next_at: int
     ) -> bool:
-        """Atomically moves a recurrence to its next occurrence.
-
-        Returns True only for the caller that claimed this occurrence, so two
-        ticks can't post the same instance twice.
-        """
-        cur = await self.conn.execute(
+        """Atomically moves a recurrence to its next occurrence."""
+        cur = self.conn.sync_execute(
             "UPDATE recurrences SET next_at = ? "
             "WHERE id = ? AND next_at = ? AND active = 1",
             (new_next_at, recurrence_id, old_next_at),
         )
-        await self.conn.commit()
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+        cur.close()
+        self.conn.sync_commit()
+        if changed:
+            self._notify_schedule()
+        return changed
 
     async def list_recurrences(self, guild_id: int):
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM recurrences WHERE guild_id = ? AND active = 1 "
             "ORDER BY next_at",
             (guild_id,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
+
+    async def count_recurrences(self, guild_id: int) -> int:
+        cur = self.conn.sync_execute(
+            "SELECT COUNT(*) FROM recurrences WHERE guild_id = ? AND active = 1",
+            (guild_id,),
+        )
+        count = cur.fetchone()[0]
+        cur.close()
+        return count
 
     async def deactivate_recurrence(self, recurrence_id: int, guild_id: int) -> bool:
-        cur = await self.conn.execute(
+        cur = self.conn.sync_execute(
             "UPDATE recurrences SET active = 0 WHERE id = ? AND guild_id = ?",
             (recurrence_id, guild_id),
         )
-        await self.conn.commit()
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+        cur.close()
+        self.conn.sync_commit()
+        if changed:
+            self._notify_guild(guild_id)
+            self._notify_schedule()
+        return changed
 
     # ----- Recruitment -----
 
@@ -635,144 +905,224 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
         fields.setdefault("created_at", int(time.time()))
         columns = ", ".join(fields)
         placeholders = ", ".join("?" for _ in fields)
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             f"INSERT INTO applications ({columns}) VALUES ({placeholders})",
             tuple(fields.values()),
-        ) as cur:
-            app_id = cur.lastrowid
-        await self.conn.commit()
+        )
+        app_id = cur.lastrowid
+        cur.close()
+        self.conn.sync_commit()
         return app_id
 
     async def get_application(self, app_id: int):
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM applications WHERE id = ?", (app_id,)
-        ) as cur:
-            return await cur.fetchone()
+        )
+        row = cur.fetchone()
+        cur.close()
+        return dict(row) if row is not None else None
 
     async def get_pending_application(self, guild_id: int, user_id: int):
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             """SELECT * FROM applications
                WHERE guild_id = ? AND user_id = ? AND status = 'pending'""",
             (guild_id, user_id),
-        ) as cur:
-            return await cur.fetchone()
+        )
+        row = cur.fetchone()
+        cur.close()
+        return dict(row) if row is not None else None
 
     async def set_application_card(
         self, app_id: int, channel_id: int, card_message_id: int
     ) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             "UPDATE applications SET channel_id = ?, card_message_id = ? WHERE id = ?",
             (channel_id, card_message_id, app_id),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
 
     async def set_application_status(
         self, app_id: int, status: str, *, reviewer_id: int | None, reason: str | None
     ) -> bool:
-        """Decide a still-pending application. Returns False if it was already
-        decided (a second officer clicked) — the same guard used for the
-        notification race."""
-        async with self.conn.execute(
+        """Decide a still-pending application. False if already decided."""
+        cur = self.conn.sync_execute(
             """UPDATE applications
                SET status = ?, reviewer_id = ?, reason = ?, decided_at = ?
                WHERE id = ? AND status = 'pending'""",
             (status, reviewer_id, reason, int(time.time()), app_id),
-        ) as cur:
-            changed = cur.rowcount > 0
-        await self.conn.commit()
+        )
+        changed = cur.rowcount > 0
+        cur.close()
+        self.conn.sync_commit()
         return changed
 
     async def delete_application(self, app_id: int) -> None:
-        await self.conn.execute("DELETE FROM applications WHERE id = ?", (app_id,))
-        await self.conn.commit()
+        self.conn.sync_execute("DELETE FROM applications WHERE id = ?", (app_id,))
+        self.conn.sync_commit()
 
     # ----- RSVP ("are you coming?" before the event) -----
 
     async def events_to_rsvp(self, now_ts: int, window_s: int):
         """Scheduled open events whose RSVP prompt is due and not yet sent."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
                WHERE status = 'open' AND rsvp_sent = 0
                  AND starts_at IS NOT NULL AND starts_at <= ?""",
             (now_ts + window_s,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     async def mark_rsvp_sent(self, message_id: int) -> bool:
-        """Atomically claims the RSVP prompt for a still-open event.
-
-        Returns True only if this call claimed it (open and not yet sent); a
-        cancelled/completed or already-claimed event returns False, so the loop
-        posts the 'are you coming?' prompt at most once and never for an event
-        that was cancelled between the due-query and the send.
-        """
-        cur = await self.conn.execute(
+        """Atomically claims the RSVP prompt for a still-open event."""
+        cur = self.conn.sync_execute(
             "UPDATE events SET rsvp_sent = 1 "
             "WHERE message_id = ? AND status = 'open' AND rsvp_sent = 0",
             (message_id,),
         )
-        await self.conn.commit()
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+        cur.close()
+        self.conn.sync_commit()
+        if changed:
+            cached = self._events_cache.get(message_id, _MISSING)
+            if cached is not _MISSING and cached is not None:
+                cached["rsvp_sent"] = 1
+        return changed
 
     async def events_in_checkin(self, now_ts: int, lead_s: int):
-        """Open events with a check-in posted that start within `lead_s`.
-
-        These are the events whose unanswered seats may be due to go to the
-        waitlist; an event that has already started is left alone.
-        """
-        async with self.conn.execute(
+        """Open events with a check-in posted that start within `lead_s`."""
+        cur = self.conn.sync_execute(
             """SELECT * FROM events
                WHERE status = 'open' AND rsvp_sent = 1
                  AND rsvp_prompt_id IS NOT NULL
                  AND starts_at IS NOT NULL AND starts_at > ? AND starts_at <= ?""",
             (now_ts, now_ts + lead_s),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     async def set_rsvp_prompt_id(self, message_id: int, prompt_id: int) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             "UPDATE events SET rsvp_prompt_id = ? WHERE message_id = ?",
             (prompt_id, message_id),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        cached = self._events_cache.get(message_id, _MISSING)
+        if cached is not _MISSING and cached is not None:
+            cached["rsvp_prompt_id"] = prompt_id
+        self._rsvp_prompt_map[prompt_id] = message_id
+        self._notify_schedule()
 
     async def get_event_by_rsvp_prompt(self, prompt_id: int):
         """The event a given RSVP prompt message belongs to (for its buttons)."""
-        async with self.conn.execute(
+        mapped_mid = self._rsvp_prompt_map.get(prompt_id)
+        if mapped_mid is not None:
+            ev = await self.get_event(mapped_mid)
+            if ev is not None and ev.get("rsvp_prompt_id") == prompt_id:
+                return ev
+            self._rsvp_prompt_map.pop(prompt_id, None)
+        cur = self.conn.sync_execute(
             "SELECT * FROM events WHERE rsvp_prompt_id = ?", (prompt_id,)
-        ) as cur:
-            return await cur.fetchone()
+        )
+        row = cur.fetchone()
+        cur.close()
+        if row is None:
+            return None
+        ev = dict(row)
+        self._events_cache[ev["message_id"]] = ev
+        self._rsvp_prompt_map[prompt_id] = ev["message_id"]
+        return ev
 
     async def set_rsvp(self, message_id: int, user_id: int, status: str) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             """INSERT OR REPLACE INTO rsvp (message_id, user_id, status)
                VALUES (?, ?, ?)""",
             (message_id, user_id, status),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        cached = self._rsvp_cache.get(message_id)
+        if cached is not None:
+            updated = [r for r in cached if r["user_id"] != user_id]
+            updated.append(
+                {"message_id": message_id, "user_id": user_id, "status": status}
+            )
+            self._rsvp_cache[message_id] = updated
+
+    async def rsvp_respond_atomic(
+        self,
+        message_id: int,
+        user_id: int,
+        status: str,
+        *,
+        remove_signup: bool = False,
+    ) -> None:
+        """Records a check-in answer (and drops the seat on decline) in 1 commit."""
+        if remove_signup:
+            self.conn.sync_execute(
+                "DELETE FROM signups WHERE message_id = ? AND user_id = ?",
+                (message_id, user_id),
+            )
+        self.conn.sync_execute(
+            """INSERT OR REPLACE INTO rsvp (message_id, user_id, status)
+               VALUES (?, ?, ?)""",
+            (message_id, user_id, status),
+        )
+        self.conn.sync_commit()
+        if remove_signup:
+            cached_s = self._signups_cache.get(message_id)
+            if cached_s is not None:
+                self._signups_cache[message_id] = [
+                    s for s in cached_s if s["user_id"] != user_id
+                ]
+            self._notify_guild(self._event_guild_id(message_id))
+        cached_r = self._rsvp_cache.get(message_id)
+        if cached_r is not None:
+            updated = [r for r in cached_r if r["user_id"] != user_id]
+            updated.append(
+                {"message_id": message_id, "user_id": user_id, "status": status}
+            )
+            self._rsvp_cache[message_id] = updated
 
     async def get_rsvps(self, message_id: int):
-        async with self.conn.execute(
+        cached = self._rsvp_cache.get(message_id)
+        if cached is not None:
+            return list(cached)
+        cur = self.conn.sync_execute(
             "SELECT * FROM rsvp WHERE message_id = ?", (message_id,)
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        self._rsvp_cache[message_id] = rows
+        return list(rows)
 
     # ----- Per-guild settings -----
 
     async def get_settings(self, guild_id: int):
-        async with self.conn.execute(
+        cached = self._settings_cache.get(guild_id, _MISSING)
+        if cached is not _MISSING:
+            return cached
+        cur = self.conn.sync_execute(
             "SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,)
-        ) as cur:
-            return await cur.fetchone()
+        )
+        row = cur.fetchone()
+        cur.close()
+        result = dict(row) if row is not None else None
+        self._settings_cache[guild_id] = result
+        return result
 
     async def set_setting(self, guild_id: int, column: str, value) -> None:
         # `column` always comes from the code (never from user input).
-        await self.conn.execute(
+        self.conn.sync_execute(
             f"""INSERT INTO guild_settings (guild_id, {column}) VALUES (?, ?)
                 ON CONFLICT(guild_id) DO UPDATE SET {column} = excluded.{column}""",
             (guild_id, value),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
+        self._settings_cache.pop(guild_id, None)
+        self._notify_guild(guild_id)
+        self._notify_schedule()
 
     async def get_language(self, guild_id: int) -> str | None:
         row = await self.get_settings(guild_id)
@@ -783,10 +1133,127 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
 
     async def guilds_with_availability(self):
         """Guilds where the weekly availability board is enabled."""
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM guild_settings WHERE dispo_channel_id IS NOT NULL"
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
+
+    # ----- Scheduler deadline introspection (indexed MIN queries) -----
+
+    def next_group_deadline(
+        self,
+        now_ts: int,
+        *,
+        rsvp_window_s: int,
+        checkin_lead_s: int,
+        voice_lead_s: int,
+        voice_grace_s: int,
+        cleanup_grace_s: int,
+        recurrence_lead_s: int,
+    ) -> int | None:
+        """Earliest UTC timestamp when any Groups background action is due."""
+        deadlines: list[int] = []
+
+        # 1. Next RSVP prompt due: starts_at - rsvp_window_s
+        cur = self.conn.sync_execute(
+            """SELECT MIN(starts_at) FROM events
+               WHERE status = 'open' AND rsvp_sent = 0
+                 AND starts_at IS NOT NULL"""
+        )
+        v = cur.fetchone()[0]
+        cur.close()
+        if v is not None:
+            deadlines.append(v - rsvp_window_s)
+
+        # 2. Next check-in autofill window: starts_at - checkin_lead_s (while open)
+        if checkin_lead_s > 0:
+            cur = self.conn.sync_execute(
+                """SELECT MIN(starts_at) FROM events
+                   WHERE status = 'open' AND rsvp_sent = 1
+                     AND rsvp_prompt_id IS NOT NULL
+                     AND starts_at IS NOT NULL AND starts_at > ?""",
+                (now_ts,),
+            )
+            v = cur.fetchone()[0]
+            cur.close()
+            if v is not None:
+                # Inside an active check-in window, re-check at deadline or soon.
+                deadlines.append(max(now_ts + 15, v - checkin_lead_s))
+
+        # 3. Next voice channel creation: starts_at - voice_lead_s
+        cur = self.conn.sync_execute(
+            """SELECT MIN(starts_at) FROM events
+               WHERE status = 'open' AND voice_created = 0
+                 AND starts_at IS NOT NULL AND starts_at > ?""",
+            (now_ts - voice_grace_s,),
+        )
+        v = cur.fetchone()[0]
+        cur.close()
+        if v is not None:
+            deadlines.append(v - voice_lead_s)
+
+        # 4. Next stale voice cleanup
+        cur = self.conn.sync_execute(
+            """SELECT MIN(CASE WHEN status IN ('done', 'cancelled') THEN 0
+                               ELSE COALESCE(starts_at, 0) + ? END)
+               FROM events WHERE voice_channel_id IS NOT NULL""",
+            (voice_grace_s,),
+        )
+        v = cur.fetchone()[0]
+        cur.close()
+        if v is not None:
+            deadlines.append(v)
+
+        # 5. Next recurring event due: next_at - recurrence_lead_s
+        cur = self.conn.sync_execute(
+            "SELECT MIN(next_at) FROM recurrences WHERE active = 1"
+        )
+        v = cur.fetchone()[0]
+        cur.close()
+        if v is not None:
+            deadlines.append(v - recurrence_lead_s)
+
+        # 6. Next past event cleanup: starts_at + cleanup_grace_s
+        if cleanup_grace_s > 0:
+            cur = self.conn.sync_execute(
+                "SELECT MIN(starts_at) FROM events WHERE starts_at IS NOT NULL"
+            )
+            v = cur.fetchone()[0]
+            cur.close()
+            if v is not None:
+                deadlines.append(v + cleanup_grace_s)
+
+        # 7. Next upcoming event start (for bot status & dashboard updates)
+        cur = self.conn.sync_execute(
+            """SELECT MIN(starts_at) FROM events
+               WHERE status = 'open' AND starts_at IS NOT NULL AND starts_at >= ?""",
+            (now_ts,),
+        )
+        v = cur.fetchone()[0]
+        cur.close()
+        if v is not None:
+            deadlines.append(v)
+
+        return min(deadlines) if deadlines else None
+
+    def next_lfg_expiry(self) -> int | None:
+        """Earliest UTC timestamp when any LFG or available-now entry expires."""
+        c1 = self.conn.sync_execute("SELECT MIN(expires_at) FROM lfg_entries")
+        v1 = c1.fetchone()[0]
+        c1.close()
+        c2 = self.conn.sync_execute("SELECT MIN(expires_at) FROM available_now")
+        v2 = c2.fetchone()[0]
+        c2.close()
+        vals = [v for v in (v1, v2) if v is not None]
+        return min(vals) if vals else None
+
+    def next_timer_ping_delete(self) -> int | None:
+        cur = self.conn.sync_execute("SELECT MIN(delete_at) FROM timer_pings")
+        v = cur.fetchone()[0]
+        cur.close()
+        return v
 
     # ----- Polls (/vote) -----
 
@@ -799,88 +1266,98 @@ class Database(ProfilesMixin, BoardsMixin, EventTypesMixin, TimersMixin):
         question: str,
         options_json: str,
     ) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             """INSERT INTO polls
                (message_id, guild_id, channel_id, creator_id, question, options)
                VALUES (?, ?, ?, ?, ?, ?)""",
             (message_id, guild_id, channel_id, creator_id, question, options_json),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
 
     async def get_poll(self, message_id: int):
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM polls WHERE message_id = ?", (message_id,)
-        ) as cur:
-            return await cur.fetchone()
+        )
+        row = cur.fetchone()
+        cur.close()
+        return dict(row) if row is not None else None
 
     async def set_poll_status(self, message_id: int, status: str) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             "UPDATE polls SET status = ? WHERE message_id = ?", (status, message_id)
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
 
     async def set_vote(self, message_id: int, user_id: int, choice: int) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             """INSERT OR REPLACE INTO poll_votes (message_id, user_id, choice)
                VALUES (?, ?, ?)""",
             (message_id, user_id, choice),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
 
     async def get_votes(self, message_id: int):
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM poll_votes WHERE message_id = ? ORDER BY rowid",
             (message_id,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows
 
     # ----- Weekly availability (/availability) -----
 
     async def create_availability(
         self, message_id: int, guild_id: int, channel_id: int, week_label: str
     ) -> None:
-        await self.conn.execute(
+        self.conn.sync_execute(
             """INSERT INTO dispos (message_id, guild_id, channel_id, week_label)
                VALUES (?, ?, ?, ?)""",
             (message_id, guild_id, channel_id, week_label),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
 
     async def get_availability(self, message_id: int):
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM dispos WHERE message_id = ?", (message_id,)
-        ) as cur:
-            return await cur.fetchone()
+        )
+        row = cur.fetchone()
+        cur.close()
+        return dict(row) if row is not None else None
 
     async def toggle_availability(
         self, message_id: int, user_id: int, day: int
     ) -> bool:
         """Ticks/unticks a day. Returns True if the day was just ticked."""
-        cur = await self.conn.execute(
+        cur = self.conn.sync_execute(
             "DELETE FROM dispo_marks WHERE message_id = ? AND user_id = ? AND day = ?",
             (message_id, user_id, day),
         )
-        if cur.rowcount:
-            await self.conn.commit()
+        deleted = cur.rowcount > 0
+        cur.close()
+        if deleted:
+            self.conn.sync_commit()
             return False
-        await self.conn.execute(
+        self.conn.sync_execute(
             "INSERT INTO dispo_marks (message_id, user_id, day) VALUES (?, ?, ?)",
             (message_id, user_id, day),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
         return True
 
     async def clear_availability(self, message_id: int, user_id: int) -> None:
         """Removes every day a member ticked on a board."""
-        await self.conn.execute(
+        self.conn.sync_execute(
             "DELETE FROM dispo_marks WHERE message_id = ? AND user_id = ?",
             (message_id, user_id),
         )
-        await self.conn.commit()
+        self.conn.sync_commit()
 
     async def get_availability_marks(self, message_id: int):
-        async with self.conn.execute(
+        cur = self.conn.sync_execute(
             "SELECT * FROM dispo_marks WHERE message_id = ? ORDER BY rowid",
             (message_id,),
-        ) as cur:
-            return await cur.fetchall()
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        return rows

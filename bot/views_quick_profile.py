@@ -12,7 +12,7 @@ from . import config, i18n
 from .errors import ModalErrorMixin, ViewErrorMixin
 from .logic import class_fits_role, roles_for_class
 from .utils import app_emojis
-from .views_common import EVENT_LOCKS, refresh_event_message
+from .views_common import EVENT_LOCKS, coalesced_refresh_event, refresh_event_message
 
 
 def ordered_classes_for_role(role: str) -> list[str]:
@@ -139,16 +139,21 @@ class QuickClassView(ViewErrorMixin, discord.ui.View):
                 await db.set_signup_character(
                     self.event["message_id"], interaction.user.id, char_id
                 )
-                await interaction.response.edit_message(
-                    content=i18n.t(
-                        "signup.quick_class_saved",
-                        self.lang,
-                        char_class=char_class,
-                    ),
-                    view=QuickIgnView(fresh, char_id, self.lang),
-                )
-                await refresh_event_message(interaction.client, fresh)
-                return
+            else:
+                fresh = None
+        if fresh is not None:
+            await interaction.response.edit_message(
+                content=i18n.t(
+                    "signup.quick_class_saved",
+                    self.lang,
+                    char_class=char_class,
+                ),
+                view=QuickIgnView(fresh, char_id, self.lang),
+            )
+            await coalesced_refresh_event(
+                interaction.client, fresh, refresh_fn=refresh_event_message
+            )
+            return
         await interaction.response.edit_message(
             content=i18n.t(
                 "signup.quick_class_saved", self.lang, char_class=char_class

@@ -219,11 +219,14 @@ def _normalize_year(raw: str | None) -> int | None:
     return year + 2000 if year < 100 else year
 
 
+_DAY_KEYWORDS_SORTED = tuple(sorted(DAY_KEYWORDS, key=len, reverse=True))
+
+
 def _parse_time(s: str, lang: str = "en") -> tuple[int, int]:
     """Converts "21:00", "21h30", "9pm" or "9:30pm" into (hour, minute)."""
     m = _TIME_RE.match(s)
     # A bare number like "21" is ambiguous: require a separator or am/pm.
-    if not m or (m.group(3) is None and not re.search(r"[h:]", s)):
+    if not m or (m.group(3) is None and "h" not in s and ":" not in s):
         raise ParseError(i18n.t("time.bad_time", lang))
     hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3)
     if ampm:
@@ -250,7 +253,7 @@ def _extract_date_prefix(s: str, tz, lang: str):
       - `None`:      no date prefix found (`rest == s`)
     """
     # Longest keyword first so "ce soir" beats single-word prefixes.
-    for keyword in sorted(DAY_KEYWORDS, key=len, reverse=True):
+    for keyword in _DAY_KEYWORDS_SORTED:
         if s == keyword or s.startswith((keyword + " ", keyword + ",")):
             return "keyword", DAY_KEYWORDS[keyword], s[len(keyword) :].strip()
 

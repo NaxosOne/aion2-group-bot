@@ -5,6 +5,7 @@ their times out alone. Field bosses respawn a set time after each kill, which
 only players see: members report those with the board's buttons.
 """
 
+import functools
 import logging
 import time
 from datetime import datetime
@@ -12,19 +13,21 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 from .. import i18n, theme
 from ..branding import brand
 from ..errors import ModalErrorMixin, ViewErrorMixin, resilient_tick
+from ..scheduler import EventDrivenLoop
 from ..utils.boss_timers import (
     DEFAULT_LEAD_MINUTES,
     DEFAULT_TIMEZONE,
     GROUPS,
     PING_LIFETIME_S,
+    SAME_SPAWN_S,
     TIMERS,
     TIMERS_BY_KEY,
-    due_pings,
+    UP_WINDOW_S,
     parse_countdown,
     parse_schedule,
     respawn_seconds,
@@ -41,13 +44,18 @@ CLOCK_TIMERS = [timer for timer in TIMERS if timer.schedule is not None]
 SAME_DAY_S = 18 * 3600
 
 
-def board_timezone(board) -> ZoneInfo:
-    """The server's game clock, falling back to the default if unset or bad."""
-    name = (board["timezone"] if board is not None else None) or DEFAULT_TIMEZONE
+@functools.lru_cache(maxsize=64)
+def _cached_zoneinfo(name: str) -> ZoneInfo:
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def board_timezone(board) -> ZoneInfo:
+    """The server's game clock, falling back to the default if unset or bad."""
+    name = (board["timezone"] if board is not None else None) or DEFAULT_TIMEZONE
+    return _cached_zoneinfo(name)
 
 
 def board_lead_minutes(board) -> int:
@@ -84,7 +92,14 @@ def _timer_line(timer, state, lang: str, now: int) -> str:
     return f"**{timer.name}** · " + " · ".join(parts)
 
 
-def build_timers_embed(rows: dict, tz: ZoneInfo, lang: str, now: int) -> discord.Embed:
+def build_timers_embed(
+    rows: dict,
+    tz: ZoneInfo,
+    lang: str,
+    now: int,
+    *,
+    states: dict | None = None,
+) -> discord.Embed:
     """The board: one section per group, one line per timer. Countdowns are
     Discord timestamps, so they tick on their own and the message only needs
     an edit when a timer rolls over."""
@@ -92,7 +107,12 @@ def build_timers_embed(rows: dict, tz: ZoneInfo, lang: str, now: int) -> discord
     for group in GROUPS:
         lines = [
             _timer_line(
-                timer, timer_state(timer, rows.get(timer.key), now, tz), lang, now
+                timer,
+                states[timer.key]
+                if states is not None
+                else timer_state(timer, rows.get(timer.key), now, tz),
+                lang,
+                now,
             )
             for timer in TIMERS
             if timer.group == group
@@ -223,23 +243,59 @@ class Timers(commands.GroupCog, group_name="timers"):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        # The board as last drawn per guild, to skip edits that change nothing.
-        self._drawn: dict[int, dict] = {}
+        # Lightweight state signature per guild to skip building & editing
+        # unchanged boards completely.
+        self._drawn: dict[int, tuple] = {}
+        self._next_deadline: float | None = None
+        self._scheduler = EventDrivenLoop(
+            bot,
+            "timers",
+            self.tick,
+            lambda _now: self._next_deadline,
+            max_sleep=600.0,
+        )
 
     async def cog_load(self):
-        self.tick.start()
+        if hasattr(self.bot.db, "add_schedule_change_listener"):
+            self.bot.db.add_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.start()
 
     async def cog_unload(self):
-        self.tick.cancel()
+        if hasattr(self.bot.db, "remove_schedule_change_listener"):
+            self.bot.db.remove_schedule_change_listener(self._scheduler.notify)
+        self._scheduler.cancel()
+
+    @staticmethod
+    def _state_signature(states: dict, tz: ZoneInfo, lang: str, now: int) -> tuple:
+        clock = datetime.fromtimestamp(now, tz).strftime("%Z")
+        return (
+            lang,
+            clock,
+            tuple(
+                (
+                    timer.key,
+                    states[timer.key],
+                    (states[timer.key].next_at - now < SAME_DAY_S)
+                    if states[timer.key].next_at is not None
+                    else None,
+                )
+                for timer in TIMERS
+            ),
+        )
 
     async def board_embed(self, guild, now: int) -> discord.Embed:
-        """Builds the guild's board and remembers it as the drawn state."""
+        """Builds the guild's board and remembers its drawn state signature."""
         db = self.bot.db
         lang = await i18n.resolve_lang(db, guild)
         board = await db.get_timer_board(guild.id)
         rows = await db.get_boss_timers(guild.id)
-        embed = build_timers_embed(rows, board_timezone(board), lang, now)
-        self._drawn[guild.id] = embed.to_dict()
+        tz = board_timezone(board)
+        states = {
+            timer.key: timer_state(timer, rows.get(timer.key), now, tz)
+            for timer in TIMERS
+        }
+        embed = build_timers_embed(rows, tz, lang, now, states=states)
+        self._drawn[guild.id] = self._state_signature(states, tz, lang, now)
         return embed
 
     async def _refuse_non_admin(self, interaction: discord.Interaction, lang) -> bool:
@@ -515,24 +571,26 @@ class Timers(commands.GroupCog, group_name="timers"):
             lines.append(f"**{timer.name}** · {detail}")
         return "\n".join(lines)
 
-    # ----- Background loop: keep boards current, ping, clean up -----
+    # ----- Background loop: event-driven board refresh, pings, cleanup -----
 
-    @tasks.loop(seconds=30)
     @resilient_tick
     async def tick(self):
         now = int(time.time())
+        deadlines: list[int] = []
         for board in await self.bot.db.timer_boards():
             # One guild's failure must never stall every other server.
             try:
-                await self._refresh_board(board, now)
-                await self._send_pings(board, now)
+                nxt = await self._process_board(board, now)
+                if nxt is not None:
+                    deadlines.append(nxt)
             except Exception:
                 log.exception("Boss timers failed for guild %s", board["guild_id"])
         await self._sweep_pings(now)
-
-    @tick.before_loop
-    async def _wait_ready(self):
-        await self.bot.wait_until_ready()
+        if hasattr(self.bot.db, "next_timer_ping_delete"):
+            next_del = self.bot.db.next_timer_ping_delete()
+            if next_del is not None:
+                deadlines.append(next_del)
+        self._next_deadline = float(min(deadlines)) if deadlines else None
 
     async def _channel(self, channel_id: int):
         channel = self.bot.get_channel(channel_id)
@@ -543,32 +601,119 @@ class Timers(commands.GroupCog, group_name="timers"):
                 return None
         return channel
 
-    async def _refresh_board(self, board, now: int) -> None:
+    async def _process_board(self, board, now: int) -> int | None:
+        """Single-pass refresh + ping check + next transition calculation."""
+        db = self.bot.db
+        guild_id = board["guild_id"]
+        guild = self.bot.get_guild(guild_id)
+        rows = await db.get_boss_timers(guild_id)
+        tz = board_timezone(board)
+        lead_s = board_lead_minutes(board) * 60
+        states = {
+            timer.key: timer_state(timer, rows.get(timer.key), now, tz)
+            for timer in TIMERS
+        }
+
+        if guild is not None:
+            await self._refresh_board(board, now, rows=rows, tz=tz, states=states)
+        await self._send_pings(board, now, rows=rows, states=states, lead_s=lead_s)
+
+        # Compute earliest future timestamp when any timer transitions state,
+        # drops its date prefix, or becomes eligible for a role ping.
+        transitions: list[int] = []
+        for timer in TIMERS:
+            st = states[timer.key]
+            row = rows.get(timer.key)
+            if st.live_until is not None and st.live_until > now:
+                transitions.append(st.live_until)
+            if st.up_since is not None:
+                up_end = st.up_since + UP_WINDOW_S + 1
+                if up_end > now:
+                    transitions.append(up_end)
+            if st.next_at is not None:
+                if st.next_at > now:
+                    transitions.append(st.next_at)
+                same_day_flip = st.next_at - SAME_DAY_S
+                if same_day_flip > now:
+                    transitions.append(same_day_flip)
+                if row is not None and row["role_id"]:
+                    ping_at = st.next_at - lead_s
+                    if ping_at > now:
+                        transitions.append(ping_at)
+        return min(transitions) if transitions else None
+
+    async def _refresh_board(
+        self,
+        board,
+        now: int,
+        *,
+        rows: dict | None = None,
+        tz: ZoneInfo | None = None,
+        states: dict | None = None,
+    ) -> None:
         guild = self.bot.get_guild(board["guild_id"])
         if guild is None:
             return
-        drawn = self._drawn.get(guild.id)
-        embed = await self.board_embed(guild, now)
-        if embed.to_dict() == drawn:
+        db = self.bot.db
+        lang = await i18n.resolve_lang(db, guild)
+        if rows is None:
+            rows = await db.get_boss_timers(guild.id)
+        if tz is None:
+            tz = board_timezone(board)
+        if states is None:
+            states = {
+                timer.key: timer_state(timer, rows.get(timer.key), now, tz)
+                for timer in TIMERS
+            }
+        sig = self._state_signature(states, tz, lang, now)
+        if sig == self._drawn.get(guild.id):
             return
+        embed = build_timers_embed(rows, tz, lang, now, states=states)
         channel = await self._channel(board["channel_id"])
         if channel is None:
             return
         try:
             await channel.get_partial_message(board["message_id"]).edit(embed=embed)
+            self._drawn[guild.id] = sig
         except discord.NotFound:
             # The board was deleted: forget it rather than retry every tick.
-            await self.bot.db.set_timer_board(guild.id, None, None)
+            self._drawn.pop(guild.id, None)
+            await db.set_timer_board(guild.id, None, None)
         except discord.HTTPException:
-            self._drawn.pop(guild.id, None)  # try again on the next tick
+            self._drawn.pop(guild.id, None)  # try again on the next wakeup
 
-    async def _send_pings(self, board, now: int) -> None:
+    async def _send_pings(
+        self,
+        board,
+        now: int,
+        *,
+        rows: dict | None = None,
+        states: dict | None = None,
+        lead_s: int | None = None,
+    ) -> None:
         db = self.bot.db
         guild_id = board["guild_id"]
-        rows = await db.get_boss_timers(guild_id)
-        lead_s = board_lead_minutes(board) * 60
+        if rows is None:
+            rows = await db.get_boss_timers(guild_id)
+        if lead_s is None:
+            lead_s = board_lead_minutes(board) * 60
+        tz = board_timezone(board) if states is None else None
         by_spawn: dict[int, list] = {}
-        for timer, spawn in due_pings(rows, now, board_timezone(board), lead_s):
+        for timer in TIMERS:
+            row = rows.get(timer.key)
+            if not (row and row["role_id"]):
+                continue
+            st = (
+                states[timer.key]
+                if states is not None
+                else timer_state(timer, row, now, tz)
+            )
+            spawn = st.next_at
+            if spawn is None or spawn - now > lead_s:
+                continue
+            pinged = row["pinged_for"]
+            if pinged is not None and abs(spawn - pinged) < SAME_SPAWN_S:
+                continue
             # Claim first: a restart or a slow send must never ping twice.
             if await db.claim_boss_ping(guild_id, timer.key, spawn):
                 by_spawn.setdefault(spawn, []).append(timer)
@@ -580,8 +725,6 @@ class Timers(commands.GroupCog, group_name="timers"):
         lang = await i18n.resolve_lang(db, self.bot.get_guild(guild_id))
         for spawn, timers in by_spawn.items():
             roles = dict.fromkeys(rows[timer.key]["role_id"] for timer in timers)
-            # A field boss whose time was restarted from an older report is
-            # marked, so nobody takes the guess for a confirmed spawn.
             names = [
                 f"≈ {timer.name}"
                 if timer.respawn_minutes and rows[timer.key]["spawn_at"] != spawn

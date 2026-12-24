@@ -40,7 +40,9 @@ from .views_common import (
     EVENT_LOCKS,
     archive_event_thread,
     character_option,
+    coalesced_refresh_event,
     deliver_event_post,
+    forget_event_state,
     is_layout_card,
     refresh_event_message,
 )
@@ -232,25 +234,39 @@ class CharacterPicker(ViewErrorMixin, discord.ui.View):
                 await db.set_signup_character(
                     self.event["message_id"], interaction.user.id, character_id
                 )
-                await interaction.response.edit_message(
-                    content=i18n.t(
-                        "signup.bringing",
-                        lang,
-                        name=character["char_name"],
-                        title=self.event["title"],
-                    ),
-                    view=None,
+                promo_messages = []
+            else:
+                (
+                    message,
+                    _party_before,
+                    _party_after,
+                    promo_messages,
+                ) = await self.signups._perform_join_with_diff(
+                    interaction, self.event, self.role, character, lang
                 )
-                await refresh_event_message(interaction.client, self.event)
-                return
 
-            message, party_before = await self.signups.perform_join(
-                interaction, self.event, self.role, character, lang
+        if self.switching:
+            await interaction.response.edit_message(
+                content=i18n.t(
+                    "signup.bringing",
+                    lang,
+                    name=character["char_name"],
+                    title=self.event["title"],
+                ),
+                view=None,
             )
-            await interaction.response.edit_message(content=message, view=None)
-            await refresh_event_message(interaction.client, self.event)
-            await checkin.sync_prompt(interaction.client, self.event)
-            await self.signups.announce_promoted(interaction, self.event, party_before)
+            await coalesced_refresh_event(
+                interaction.client, self.event, refresh_fn=refresh_event_message
+            )
+            return
+
+        await interaction.response.edit_message(content=message, view=None)
+        await coalesced_refresh_event(
+            interaction.client, self.event, refresh_fn=refresh_event_message
+        )
+        await checkin.sync_prompt(interaction.client, self.event)
+        if promo_messages:
+            await checkin.announce(interaction.followup.send, promo_messages)
 
 
 def _post_kind(interaction: discord.Interaction, message_id: int) -> bool | None:
@@ -364,25 +380,40 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             return
 
         async with self._locks[event["message_id"]]:
-            party_before, _ = assign(
-                event["compo"],
-                event["size"],
-                await db.get_signups(event["message_id"]),
-            )
+            signups_before = await db.get_signups(event["message_id"])
+            party_before, _ = assign(event["compo"], event["size"], signups_before)
             removed = await db.remove_signup(event["message_id"], interaction.user.id)
-            if not removed:
-                await interaction.response.send_message(
-                    i18n.t("signup.not_signed_up", lang), ephemeral=True
+            if removed:
+                now = time.time()
+                swaps = await checkin.run_autofill(interaction.client, event, now)
+                signups_after = await db.get_signups(event["message_id"])
+                party_after, _ = assign(event["compo"], event["size"], signups_after)
+                confirm_ids = await checkin.unconfirmed_ids(
+                    interaction.client, event, now, signups=signups_after
                 )
-                return
+                promo_messages = checkin.change_messages(
+                    event,
+                    party_before,
+                    party_after,
+                    list(swaps),
+                    lang,
+                    skip_user_id=interaction.user.id,
+                    confirm_ids=confirm_ids,
+                )
+            else:
+                promo_messages = []
 
-            # Past the check-in deadline the freed seat goes straight to a
-            # confirmed player, so one announcement covers the final result.
-            swaps = await checkin.run_autofill(interaction.client, event, time.time())
-            await self._update_message(interaction, event)
-            await interaction.followup.send(i18n.t("signup.left", lang), ephemeral=True)
-            await checkin.sync_prompt(interaction.client, event)
-            await self.announce_promoted(interaction, event, party_before, swaps)
+        if not removed:
+            await interaction.response.send_message(
+                i18n.t("signup.not_signed_up", lang), ephemeral=True
+            )
+            return
+
+        await self._update_message(interaction, event)
+        await interaction.followup.send(i18n.t("signup.left", lang), ephemeral=True)
+        await checkin.sync_prompt(interaction.client, event)
+        if promo_messages:
+            await checkin.announce(interaction.followup.send, promo_messages)
 
     async def _open_staff_drawer(self, interaction: discord.Interaction):
         db = interaction.client.db
@@ -462,9 +493,7 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         # Completing removes the listing outright: no "completed" post in the
         # channel, just a private confirmation to whoever pressed Done.
         await db.set_status(event["message_id"], "done")
-        # The message and its buttons are going away, so no interaction reaches
-        # this event's lock again: drop it rather than leak one lock per event.
-        self._locks.pop(event["message_id"], None)
+        forget_event_state(event["message_id"])
         done_msg = i18n.t("signup.completed", lang, title=event["title"])
         clear_view = None
         if overlaps:
@@ -537,7 +566,7 @@ class SignupView(ViewErrorMixin, discord.ui.View):
         classes = await db.get_main_classes(
             event["guild_id"], [s["user_id"] for s in signups]
         )
-        self._locks.pop(event["message_id"], None)  # see done_button
+        forget_event_state(event["message_id"])
 
         party, waitlist = assign(event["compo"], event["size"], signups)
         mentions = join_mentions(s["user_id"] for s in party + waitlist)
@@ -670,11 +699,9 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             return
 
         characters = await db.get_profiles(event["guild_id"], interaction.user.id)
-        if (
-            has_role_seats(event["compo"])
-            and characters
-            and await db.event_checks_class(event["guild_id"], event["activity"])
-        ):
+        event_type = await db.get_event_type(event["guild_id"], event["activity"])
+        checks_class = event_type is None or bool(event_type["class_check"])
+        if has_role_seats(event["compo"]) and characters and checks_class:
             # Seats are per role here, so the character has to fit the seat:
             # a sorcerer in the tank seat keeps a real tank on the waitlist.
             # Members with no registered character are taken at their word,
@@ -738,9 +765,13 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                 exclude_message_id=event["message_id"],
             )
         )
-        if other_open and await db.event_is_single_signup(
-            event["guild_id"], event["activity"]
-        ):
+        single_signup = False
+        if event_type is not None:
+            try:
+                single_signup = bool(event_type["single_signup"])
+            except (KeyError, IndexError):
+                single_signup = False
+        if other_open and single_signup:
             switch_view = SwitchRunView(
                 self,
                 event,
@@ -776,73 +807,93 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             else ""
         )
 
+        # Hold the per-event lock STRICTLY for the atomic DB + RAM transition
+        # and diff computation (<100 us), never across Discord HTTP calls.
         async with self._locks[event["message_id"]]:
-            message, party_before = await self.perform_join(
+            (
+                message,
+                _party_before,
+                party_after,
+                promo_messages,
+            ) = await self._perform_join_with_diff(
                 interaction, event, role, chosen, lang
             )
-            party, _waitlist = assign(
-                event["compo"],
-                event["size"],
-                await db.get_signups(event["message_id"]),
+            seated_now = any(s["user_id"] == interaction.user.id for s in party_after)
+
+        post_kind = _post_kind(interaction, event["message_id"])
+        if len(characters) > 1:
+            picker = CharacterPicker(
+                self,
+                event,
+                role,
+                characters,
+                current_id=chosen["id"],
+                switching=True,
+                lang=lang,
+                guild=interaction.guild,
             )
-            seated_now = any(s["user_id"] == interaction.user.id for s in party)
+            if other_ids:
+                picker.add_item(
+                    LeaveOtherRunsButton(other_ids, event["activity"], lang, row=1)
+                )
+            reply = (
+                f"{message}{overlap_note}\n{i18n.t('signup.pick_switch_hint', lang)}"
+            )
+            await interaction.response.send_message(reply, view=picker, ephemeral=True)
+            await coalesced_refresh_event(
+                interaction.client,
+                event,
+                refresh_fn=refresh_event_message,
+                layout_card=post_kind,
+            )
+        elif not characters:
+            quick = QuickClassView(event, role, lang, guild=interaction.guild)
+            if other_ids:
+                quick.add_item(
+                    LeaveOtherRunsButton(other_ids, event["activity"], lang, row=2)
+                )
+            reply = (
+                f"{message}{overlap_note}\n{i18n.t('signup.quick_class_prompt', lang)}"
+            )
+            await interaction.response.send_message(
+                reply,
+                view=quick,
+                ephemeral=True,
+            )
+            await coalesced_refresh_event(
+                interaction.client,
+                event,
+                refresh_fn=refresh_event_message,
+                layout_card=post_kind,
+            )
+        elif switching and seated_now:
+            # Switching role and still seated with 1 character: the live
+            # seat move on the card is the whole answer — no chat clutter.
+            await self._update_message(interaction, event)
+        elif other_ids:
+            await interaction.response.send_message(
+                f"{message}{overlap_note}",
+                view=LeaveOtherRunsView(other_ids, event["activity"], lang),
+                ephemeral=True,
+            )
+            await coalesced_refresh_event(
+                interaction.client,
+                event,
+                refresh_fn=refresh_event_message,
+                layout_card=post_kind,
+            )
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+            await coalesced_refresh_event(
+                interaction.client,
+                event,
+                refresh_fn=refresh_event_message,
+                layout_card=post_kind,
+            )
 
-            if len(characters) > 1:
-                picker = CharacterPicker(
-                    self,
-                    event,
-                    role,
-                    characters,
-                    current_id=chosen["id"],
-                    switching=True,
-                    lang=lang,
-                    guild=interaction.guild,
-                )
-                if other_ids:
-                    picker.add_item(
-                        LeaveOtherRunsButton(other_ids, event["activity"], lang, row=1)
-                    )
-                reply = (
-                    f"{message}{overlap_note}"
-                    f"\n{i18n.t('signup.pick_switch_hint', lang)}"
-                )
-                await interaction.response.send_message(
-                    reply, view=picker, ephemeral=True
-                )
-                await refresh_event_message(interaction.client, event)
-            elif not characters:
-                quick = QuickClassView(event, role, lang, guild=interaction.guild)
-                if other_ids:
-                    quick.add_item(
-                        LeaveOtherRunsButton(other_ids, event["activity"], lang, row=2)
-                    )
-                reply = (
-                    f"{message}{overlap_note}"
-                    f"\n{i18n.t('signup.quick_class_prompt', lang)}"
-                )
-                await interaction.response.send_message(
-                    reply,
-                    view=quick,
-                    ephemeral=True,
-                )
-                await refresh_event_message(interaction.client, event)
-            elif switching and seated_now:
-                # Switching role and still seated with 1 character: the live
-                # seat move on the card is the whole answer — no chat clutter.
-                await self._update_message(interaction, event)
-            elif other_ids:
-                await interaction.response.send_message(
-                    f"{message}{overlap_note}",
-                    view=LeaveOtherRunsView(other_ids, event["activity"], lang),
-                    ephemeral=True,
-                )
-                await refresh_event_message(interaction.client, event)
-            else:
-                await interaction.response.send_message(message, ephemeral=True)
-                await refresh_event_message(interaction.client, event)
-
-            await checkin.sync_prompt(interaction.client, event)
-            await self.announce_promoted(interaction, event, party_before)
+        await checkin.sync_prompt(interaction.client, event)
+        if promo_messages:
+            await checkin.announce(interaction.followup.send, promo_messages)
 
     @staticmethod
     def _class_refusal(event, role: str, characters: list, lang: str) -> str:
@@ -868,43 +919,49 @@ class SignupView(ViewErrorMixin, discord.ui.View):
             allowed=allowed,
         )
 
-    async def perform_join(
+    async def _perform_join_with_diff(
         self,
         interaction: discord.Interaction,
         event,
         role: str,
         character,
         lang: str = "en",
-    ) -> tuple[str, list]:
-        """Signs the member up and redraws the event.
+    ) -> tuple[str, list, list, list[str]]:
+        """Atomic state transition for a sign-up inside `EVENT_LOCKS`.
 
-        Returns the reply to show them and the party as it stood beforehand,
-        which the caller passes to announce_promoted. Callers hold the event's
-        lock around this, answer the interaction with the returned message and
-        only then redraw the event: an interaction left unanswered for three
-        seconds is dropped by Discord, so the HTTP edit must come after.
+        Returns `(reply, party_before, party_after, promotion_messages)` using
+        one single WAL transaction and minimal `assign()` passes.
         """
         db = interaction.client.db
-        party_before, _ = assign(
-            event["compo"],
-            event["size"],
-            await db.get_signups(event["message_id"]),
-        )
-        await db.upsert_signup(
-            event["message_id"],
-            interaction.user.id,
-            interaction.user.display_name,
-            role,
-            time.time(),
-            character["id"] if character else None,
-        )
-        if checkin.is_live(event, time.time()):
-            # The check-in already went out, so this member was never asked.
-            # Signing up this close to the start is the answer: they count as
-            # coming rather than as a seat nobody confirmed.
-            await db.set_rsvp(event["message_id"], interaction.user.id, YES)
+        signups_before = await db.get_signups(event["message_id"])
+        party_before, _ = assign(event["compo"], event["size"], signups_before)
+        now = time.time()
+        live_checkin = checkin.is_live(event, now)
+        if hasattr(db, "join_event_atomic"):
+            signups = await db.join_event_atomic(
+                event["message_id"],
+                interaction.user.id,
+                interaction.user.display_name,
+                role,
+                now,
+                character["id"] if character else None,
+                char_name=character["char_name"] if character else None,
+                char_class=character["char_class"] if character else None,
+                mark_rsvp_yes=live_checkin,
+            )
+        else:
+            await db.upsert_signup(
+                event["message_id"],
+                interaction.user.id,
+                interaction.user.display_name,
+                role,
+                now,
+                character["id"] if character else None,
+            )
+            if live_checkin:
+                await db.set_rsvp(event["message_id"], interaction.user.id, YES)
+            signups = await db.get_signups(event["message_id"])
 
-        signups = await db.get_signups(event["message_id"])
         party, waitlist = assign(event["compo"], event["size"], signups)
         who = (
             i18n.t("signup.with_character", lang, name=character["char_name"])
@@ -933,6 +990,33 @@ class SignupView(ViewErrorMixin, discord.ui.View):
                 label=seat_label(role, event["compo"]),
                 who=who,
             )
+
+        confirm_ids = await checkin.unconfirmed_ids(
+            interaction.client, event, now, signups=signups
+        )
+        promo_messages = checkin.change_messages(
+            event,
+            party_before,
+            party,
+            [],
+            lang,
+            skip_user_id=interaction.user.id,
+            confirm_ids=confirm_ids,
+        )
+        return message, party_before, party, promo_messages
+
+    async def perform_join(
+        self,
+        interaction: discord.Interaction,
+        event,
+        role: str,
+        character,
+        lang: str = "en",
+    ) -> tuple[str, list]:
+        """Signs the member up and returns `(reply, party_before)`."""
+        message, party_before, _party, _promos = await self._perform_join_with_diff(
+            interaction, event, role, character, lang
+        )
         return message, party_before
 
     async def _open_event(self, interaction: discord.Interaction):
@@ -1093,13 +1177,10 @@ def _queue_panel(
     selected: int | None = None,
     note: str = "",
     choosing_role: bool = False,
+    *,
+    build_embed: bool = True,
 ) -> dict:
-    """The admin queue panel as message kwargs (content, embed and view).
-
-    With nobody signed up there is nothing to pick, and Discord rejects a
-    dropdown without options, so the panel then shrinks to a single line.
-    `choosing_role` swaps the move buttons for the three role buttons.
-    """
+    """The admin queue panel as message kwargs (content, embed and view)."""
     prefix = f"{note}\n\n" if note else ""
     if not signups:
         return {
@@ -1117,7 +1198,9 @@ def _queue_panel(
         content = i18n.t("signup.manage_intro", lang)
     return {
         "content": prefix + content,
-        "embed": _queue_embed(event, signups, lang, view.selected),
+        "embed": _queue_embed(event, signups, lang, view.selected)
+        if build_embed
+        else None,
         "view": view,
     }
 
@@ -1147,20 +1230,21 @@ async def _queue_reply(
     *,
     first: bool = False,
 ) -> dict:
-    """The queue panel as message kwargs, with the queue drawn as a picture.
-
-    `first` is for the message that opens the panel (`send_message`, which
-    takes `file`); every later redraw is an edit, which takes `attachments`
-    and must always pass it, or the previous picture stays on the message.
-
-    The picture is a nicety: a queue too large for it, a server without
-    Pillow, or any drawing error falls back to the text card.
-    """
-    panel = _queue_panel(event, signups, lang, selected, note, choosing_role)
-    picture = None
-    if panel["view"] is not None and seatchart.can_draw(
+    """The queue panel as message kwargs, with the queue drawn as a picture."""
+    want_picture = bool(signups) and seatchart.can_draw(
         event["compo"], event["size"], signups
-    ):
+    )
+    panel = _queue_panel(
+        event,
+        signups,
+        lang,
+        selected,
+        note,
+        choosing_role,
+        build_embed=not want_picture,
+    )
+    picture = None
+    if panel["view"] is not None and want_picture:
         try:
             # Drawing is CPU work: keep it off the event loop.
             picture = await asyncio.to_thread(
@@ -1168,6 +1252,7 @@ async def _queue_reply(
             )
         except Exception:
             log.warning("Seat chart unavailable, using the text card", exc_info=True)
+            panel["embed"] = _queue_embed(event, signups, lang, panel["view"].selected)
 
     files = []
     if picture is not None:
@@ -1348,57 +1433,62 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
             signups = await db.get_signups(message_id)
             target = next((s for s in signups if s["user_id"] == self.selected), None)
             if target is None or target["role"] == role:
-                # They left meanwhile, or already have that role: just redraw.
-                await interaction.response.edit_message(
-                    **await _queue_reply(
-                        self.event,
-                        signups,
-                        self.lang,
-                        self.selected if target is not None else None,
-                    )
+                no_change = True
+            else:
+                no_change = False
+                party_before, _ = assign(
+                    self.event["compo"], self.event["size"], signups
                 )
-                return
+                await db.set_signup_role(message_id, self.selected, role)
+                signups = await db.get_signups(message_id)
+                await self._confirm_if_seated(interaction.client, party_before, signups)
+                swaps = await checkin.run_autofill(
+                    interaction.client, self.event, time.time(), signups=signups
+                )
+                if swaps:
+                    signups = await db.get_signups(message_id)
+                label = seat_label(role, self.event["compo"])
+                note = i18n.t(
+                    "signup.role_set",
+                    self.lang,
+                    name=target["display_name"],
+                    emoji=ROLE_EMOJI[role],
+                    label=label,
+                )
+                bumped = self._bumped(party_before, signups)
+                if bumped:
+                    names = ", ".join(f"**{s['display_name']}**" for s in bumped)
+                    note += "\n" + i18n.t(
+                        "signup.role_bumped_note", self.lang, names=names
+                    )
+                moved_notice = self._role_change_notice(signups, role, label)
 
-            party_before, _ = assign(self.event["compo"], self.event["size"], signups)
-            await db.set_signup_role(message_id, self.selected, role)
-            signups = await db.get_signups(message_id)
-            await self._confirm_if_seated(interaction.client, party_before, signups)
-            swaps = await checkin.run_autofill(
-                interaction.client, self.event, time.time()
-            )
-            signups = await db.get_signups(message_id)
-
-            label = seat_label(role, self.event["compo"])
-            note = i18n.t(
-                "signup.role_set",
-                self.lang,
-                name=target["display_name"],
-                emoji=ROLE_EMOJI[role],
-                label=label,
-            )
-            # The member keeps their queue place, so in the new role they can
-            # stand ahead of whoever held the seat. That member must not lose
-            # it in silence: the admin sees it here, and they are told below.
-            bumped = self._bumped(party_before, signups)
-            if bumped:
-                names = ", ".join(f"**{s['display_name']}**" for s in bumped)
-                note += "\n" + i18n.t("signup.role_bumped_note", self.lang, names=names)
-            # Answer the interaction first, as in _move.
+        if no_change:
             await interaction.response.edit_message(
                 **await _queue_reply(
-                    self.event, signups, self.lang, self.selected, note
+                    self.event,
+                    signups,
+                    self.lang,
+                    self.selected if target is not None else None,
                 )
             )
-            await refresh_event_message(interaction.client, self.event)
-            await checkin.sync_prompt(interaction.client, self.event)
-            await self._announce_promoted(
-                interaction,
-                party_before,
-                signups,
-                swaps,
-                moved=self._role_change_notice(signups, role, label),
-                bumped=bumped,
-            )
+            return
+
+        await interaction.response.edit_message(
+            **await _queue_reply(self.event, signups, self.lang, self.selected, note)
+        )
+        await coalesced_refresh_event(
+            interaction.client, self.event, refresh_fn=refresh_event_message
+        )
+        await checkin.sync_prompt(interaction.client, self.event)
+        await self._announce_promoted(
+            interaction,
+            party_before,
+            signups,
+            swaps,
+            moved=moved_notice,
+            bumped=bumped,
+        )
 
     def _bumped(self, party_before: list, signups: list) -> list:
         """Members a role change pushed out of the party, in queue order."""
@@ -1439,55 +1529,61 @@ class QueueManageView(ViewErrorMixin, discord.ui.View):
         async with SignupView._locks[self.event["message_id"]]:
             signups = await db.get_signups(self.event["message_id"])
             target = next((s for s in signups if s["user_id"] == self.selected), None)
-            if target is None:
-                # The picked member left the event meanwhile: just redraw.
-                await interaction.response.edit_message(
-                    **await _queue_reply(self.event, signups, self.lang)
+            if target is not None:
+                party_before, _ = assign(
+                    self.event["compo"], self.event["size"], signups
                 )
-                return
+                await db.remove_signup(self.event["message_id"], self.selected)
+                swaps = await checkin.run_autofill(
+                    interaction.client, self.event, time.time()
+                )
+                signups = await db.get_signups(self.event["message_id"])
 
-            party_before, _ = assign(self.event["compo"], self.event["size"], signups)
-            await db.remove_signup(self.event["message_id"], self.selected)
-            swaps = await checkin.run_autofill(
-                interaction.client, self.event, time.time()
-            )
-            signups = await db.get_signups(self.event["message_id"])
-
-            # Answer the interaction first, as in _move.
-            note = i18n.t("signup.removed", self.lang, name=target["display_name"])
+        if target is None:
             await interaction.response.edit_message(
-                **await _queue_reply(self.event, signups, self.lang, note=note)
+                **await _queue_reply(self.event, signups, self.lang)
             )
-            await refresh_event_message(interaction.client, self.event)
-            await checkin.sync_prompt(interaction.client, self.event)
-            await self._announce_promoted(interaction, party_before, signups, swaps)
+            return
+
+        note = i18n.t("signup.removed", self.lang, name=target["display_name"])
+        await interaction.response.edit_message(
+            **await _queue_reply(self.event, signups, self.lang, note=note)
+        )
+        await coalesced_refresh_event(
+            interaction.client, self.event, refresh_fn=refresh_event_message
+        )
+        await checkin.sync_prompt(interaction.client, self.event)
+        await self._announce_promoted(interaction, party_before, signups, swaps)
 
     async def _move(self, interaction: discord.Interaction, direction: str):
         db = interaction.client.db
         async with SignupView._locks[self.event["message_id"]]:
             signups = await db.get_signups(self.event["message_id"])
             ordered_ids = [s["user_id"] for s in _ranked_signups(signups)]
-            if self.selected not in ordered_ids:
-                # The picked member left the event meanwhile: just redraw.
-                await interaction.response.edit_message(
-                    **await _queue_reply(self.event, signups, self.lang)
+            found = self.selected in ordered_ids
+            if found:
+                party_before, _ = assign(
+                    self.event["compo"], self.event["size"], signups
                 )
-                return
+                priorities = reorder_priorities(ordered_ids, self.selected, direction)
+                await db.set_signup_priorities(self.event["message_id"], priorities)
+                signups = await db.get_signups(self.event["message_id"])
+                await self._confirm_if_seated(interaction.client, party_before, signups)
 
-            party_before, _ = assign(self.event["compo"], self.event["size"], signups)
-            priorities = reorder_priorities(ordered_ids, self.selected, direction)
-            await db.set_signup_priorities(self.event["message_id"], priorities)
-            signups = await db.get_signups(self.event["message_id"])
-            await self._confirm_if_seated(interaction.client, party_before, signups)
-
-            # Answer the interaction (redraw the ephemeral panel) before the
-            # slower HTTP edit of the public event message.
+        if not found:
             await interaction.response.edit_message(
-                **await _queue_reply(self.event, signups, self.lang, self.selected)
+                **await _queue_reply(self.event, signups, self.lang)
             )
-            await refresh_event_message(interaction.client, self.event)
-            await checkin.sync_prompt(interaction.client, self.event)
-            await self._announce_promoted(interaction, party_before, signups)
+            return
+
+        await interaction.response.edit_message(
+            **await _queue_reply(self.event, signups, self.lang, self.selected)
+        )
+        await coalesced_refresh_event(
+            interaction.client, self.event, refresh_fn=refresh_event_message
+        )
+        await checkin.sync_prompt(interaction.client, self.event)
+        await self._announce_promoted(interaction, party_before, signups)
 
     async def _confirm_if_seated(self, client, party_before: list, signups: list):
         """Counts a player an admin just moved into the party as coming.
